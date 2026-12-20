@@ -320,7 +320,8 @@ def _enc_args(enc, kbps, fps):
 
 
 def _candidates(mon, w, h, fps):
-    """Daftar (encoder, filter, butuh_qsv) dari yang paling hemat CPU."""
+    """Daftar (encoder, filter, mode) dari yang paling hemat CPU.
+    mode: "dda" (Desktop Duplication, butuh GPU), "qsv" (dda + Intel QSV), "gdi" (cadangan tanpa GPU)."""
     src = f"ddagrab=output_idx={mon['output']}:framerate={fps}:draw_mouse=1:dup_frames=1"
     scale = (w, h) != (mon["w"], mon["h"])
     filters = ff_filters()
@@ -332,27 +333,35 @@ def _candidates(mon, w, h, fps):
         if enc == "qsv":
             gpu = src + (f",scale_d3d11={w}:{h}:format=nv12" if scale and "scale_d3d11" in filters else "")
             if not scale or "scale_d3d11" in filters:
-                cands.append((enc, gpu + ",hwmap=derive_device=qsv,format=qsv", True))
+                cands.append((enc, gpu + ",hwmap=derive_device=qsv,format=qsv", "qsv"))
         else:
             if not scale:
-                cands.append((enc, src, False))
+                cands.append((enc, src, "dda"))
             else:
                 if "scale_d3d11" in filters:
-                    cands.append((enc, src + f",scale_d3d11={w}:{h}", False))
+                    cands.append((enc, src + f",scale_d3d11={w}:{h}", "dda"))
                 if enc == "amf" and "vpp_amf" in filters:
-                    cands.append((enc, src + f",vpp_amf={w}:{h}", False))
-        cands.append((enc, cpu, False))
-    cands += [("mf-hw", cpu, False), ("mf", cpu, False), ("x264", cpu.replace("format=nv12", "format=yuv420p"), False)]
+                    cands.append((enc, src + f",vpp_amf={w}:{h}", "dda"))
+        cands.append((enc, cpu, "dda"))
+    cands += [("mf-hw", cpu, "dda"), ("mf", cpu, "dda"), ("x264", cpu.replace("format=nv12", "format=yuv420p"), "dda")]
+    # Tanpa GPU / D3D11 video (VM, Remote Desktop, driver dasar): GDI + encoder CPU
+    gdi = (f"scale={w}:{h}:flags=bilinear," if scale else "") + "format=nv12"
+    cands += [("mf", gdi, "gdi"), ("x264", gdi.replace("format=nv12", "format=yuv420p"), "gdi")]
     return cands
 
 
-def _ff_cmd(mon, chain, qsv, enc_args, tail):
-    cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
-           "-init_hw_device", f"d3d11va=dx:{mon['adapter']}"]
-    if qsv:
-        cmd += ["-init_hw_device", "qsv=qs@dx"]
-    cmd += ["-filter_hw_device", "dx", "-filter_complex", chain, "-an"] + enc_args + tail
-    return cmd
+def _ff_cmd(mon, chain, mode, enc_args, tail):
+    cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if mode == "gdi":
+        x, y, w, h = mon["rect"]
+        cmd += ["-f", "gdigrab", "-framerate", str(mon.get("fps", 30)), "-offset_x", str(x), "-offset_y", str(y),
+                "-video_size", f"{w}x{h}", "-draw_mouse", "1", "-i", "desktop", "-vf", chain]
+    else:
+        cmd += ["-init_hw_device", f"d3d11va=dx:{mon['adapter']}"]
+        if mode == "qsv":
+            cmd += ["-init_hw_device", "qsv=qs@dx"]
+        cmd += ["-filter_hw_device", "dx", "-filter_complex", chain]
+    return cmd + ["-an"] + enc_args + tail
 
 
 class FFVideo:
@@ -369,8 +378,9 @@ class FFVideo:
         cands = _candidates(self.mon, self.w, self.h, self.fps)
         if key in _chain_cache:
             return cands[_chain_cache[key]]
-        for i, (enc, chain, qsv) in enumerate(cands):
-            cmd = _ff_cmd(self.mon, chain, qsv, _enc_args(enc, self.kbps, self.fps),
+        mon = dict(self.mon, fps=self.fps)
+        for i, (enc, chain, mode) in enumerate(cands):
+            cmd = _ff_cmd(mon, chain, mode, _enc_args(enc, self.kbps, self.fps),
                           ["-frames:v", "3", "-f", "null", "-"])
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=12, creationflags=CREATE_NO_WINDOW)
@@ -378,17 +388,18 @@ class FFVideo:
                 why = (r.stderr or "").strip().splitlines()[-1:] if not ok else ""
             except subprocess.TimeoutExpired:
                 ok, why = False, "timeout"
-            log(f"Coba encoder {enc:6s} {'OK' if ok else 'gagal'}: {chain.split(',', 1)[-1] if ',' in chain else '(langsung)'}"
+            log(f"Coba {mode}/{enc:6s} {'OK' if ok else 'gagal'}: {chain.split(',', 1)[-1] if ',' in chain else chain}"
                 + (f" -> {why}" if why else ""))
             if ok:
-                _chain_cache[key] = i
-                return enc, chain, qsv
+                if mode != "gdi":  # GDI bisa "berhasil" saat layar terkunci: jangan dikunci jadi pilihan tetap
+                    _chain_cache[key] = i
+                return enc, chain, mode
         raise RuntimeError("Tidak ada encoder H.264 yang jalan (layar terkunci / UAC sedang tampil?)")
 
     def start(self):
-        enc, chain, qsv = self._pick()
-        self.kind = enc
-        cmd = _ff_cmd(self.mon, chain, qsv, _enc_args(enc, self.kbps, self.fps),
+        enc, chain, mode = self._pick()
+        self.kind = enc if mode != "gdi" else f"{enc} (gdi)"
+        cmd = _ff_cmd(dict(self.mon, fps=self.fps), chain, mode, _enc_args(enc, self.kbps, self.fps),
                       ["-flush_packets", "1", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"])
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                      bufsize=0, creationflags=CREATE_NO_WINDOW)
