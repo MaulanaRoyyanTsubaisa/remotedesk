@@ -18,9 +18,8 @@ Tunnel Cloudflare yang sama dengan di Linux bisa dipakai. Ambil token-nya sekali
   - di Linux (yang sudah login cloudflared):   cloudflared tunnel token remotedesk
   - atau di dashboard Cloudflare Zero Trust -> Networks -> Tunnels -> remotedesk.
 Lalu di PC Windows, buka cmd di folder ini:
-  RemoteDesk-Host.exe --set tunnel_token=<TOKEN> --set tunnel_hostname=remote.maulanaroyyantsubaisa.my.id
-Supaya password sama dengan host Linux (klien tidak perlu diubah):
-  RemoteDesk-Host.exe --set password=<password-lama>
+  RemoteDesk-Host.exe --set tunnel_token=<TOKEN> --set tunnel_hostname=remote.maulanaroyyantsubaisa.my.id --set password=<password-host-linux>
+(password disamakan supaya klien tidak perlu diubah; semua --set ditulis dalam SATU perintah.)
 Lalu matikan dan jalankan lagi RemoteDesk-Host.exe.
 (Jangan jalankan host Linux dan Windows bersamaan dengan tunnel yang sama.)
 

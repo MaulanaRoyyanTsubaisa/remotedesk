@@ -98,9 +98,8 @@
 Pakai domain tetap yang sama dengan host Linux (sekali saja, dari cmd di folder itu):
 
 ```bat
-:: token diambil dari PC Linux:  cloudflared tunnel token remotedesk
-RemoteDesk-Host.exe --set tunnel_token=eyJh... --set tunnel_hostname=remote.domainkamu.com
-RemoteDesk-Host.exe --set password=password-yang-sama-dengan-host-linux
+:: token diambil dari PC Linux:  cloudflared tunnel token remotedesk  (semua --set dalam satu perintah)
+RemoteDesk-Host.exe --set tunnel_token=eyJh... --set tunnel_hostname=remote.domainkamu.com --set password=password-host-linux
 ```
 
 <details>

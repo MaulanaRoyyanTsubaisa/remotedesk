@@ -65,7 +65,7 @@ jobs:
       - name: Diagnose display
         continue-on-error: true
         run: |
-          RemoteDesk-Host/RemoteDesk-Host.exe --list-monitors > monitors.json
+          Start-Process RemoteDesk-Host/RemoteDesk-Host.exe -ArgumentList "--list-monitors" -RedirectStandardOutput monitors.json -Wait
           $m = (Get-Content monitors.json -Raw) -replace "`r?`n", " "
           "::notice title=monitors::$m"
 
@@ -73,8 +73,8 @@ jobs:
         id: smoke
         continue-on-error: true
         run: |
-          RemoteDesk-Host/RemoteDesk-Host.exe --set tunnel=false
-          RemoteDesk-Host/RemoteDesk-Host.exe --set preset=hemat
+          # exe ini aplikasi GUI: PowerShell tidak menunggunya kecuali pakai -Wait
+          Start-Process RemoteDesk-Host/RemoteDesk-Host.exe -ArgumentList "--set","tunnel=false","--set","preset=hemat" -Wait
           $p = Start-Process RemoteDesk-Host/RemoteDesk-Host.exe -ArgumentList "--quiet","--no-tunnel" -PassThru
           $cfg = Get-Content "$env:APPDATA/RemoteDesk/config.json" -Raw | ConvertFrom-Json
           for ($i = 0; $i -lt 30; $i++) {
