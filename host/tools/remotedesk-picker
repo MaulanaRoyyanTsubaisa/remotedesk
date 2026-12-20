@@ -1,0 +1,11 @@
+#!/bin/sh
+# Picker layar untuk xdg-desktop-portal-hyprland.
+# - Kalau RemoteDesk host yang minta (ada file tanda), pilih monitor otomatis tanpa klik.
+# - Selain itu (Discord, OBS, dll.) tampilkan picker biasa milik Hyprland.
+FLAG="${XDG_RUNTIME_DIR:-/tmp}/remotedesk-pick"
+if [ -f "$FLAG" ]; then
+    MON="$(cat "$FLAG")"
+    echo "[SELECTION]r/screen:${MON:-DP-1}"
+    exit 0
+fi
+exec hyprland-share-picker "$@"
