@@ -91,15 +91,24 @@
 
 ### 1a · PC rumah dengan Windows 10/11 (host)
 
-1. Unduh **`RemoteDesk-Host-windows.zip`** dari [Releases](../../releases), ekstrak ke folder tetap (mis. `C:\Users\kamu\RemoteDesk-Host`).
-2. Klik dua kali **`RemoteDesk-Host.exe`** → muncul **password** dan alamat → pilih **Yes** supaya otomatis jalan tiap login.
-3. Selesai. Tanpa instal, tanpa admin. Klik dua kali lagi untuk mematikan.
+1. Unduh **`RemoteDesk-Host-windows.zip`** dari [Releases](../../releases) dan ekstrak.
+2. Klik dua kali **`RemoteDesk-Host.exe`** → **Pasang MODE PENUH? → Yes** → izinkan admin sekali → muncul **password** dan alamat.
+3. Selesai. Klik dua kali lagi kapan saja untuk melihat password.
 
-Pakai domain tetap yang sama dengan host Linux (sekali saja, dari cmd di folder itu):
+**Mode penuh** (service SYSTEM, cara kerjanya sama seperti RustDesk/Parsec):
+- jalan sejak PC menyala, jadi setelah restart kamu bisa login Windows dari jauh
+- layar kunci (Win+L) tetap terlihat dan bisa dibuka dari jauh
+- jendela UAC dan aplikasi *Run as administrator* bisa diklik
+- tombol **Ctrl+Alt+Del** dan **🔒 Kunci** di klien
+- Windows Update tidak restart sendiri selama ada yang login, PC tidak sleep
+
+Pakai domain tetap (sekali saja, dari cmd di folder itu):
 
 ```bat
-:: token diambil dari PC Linux:  cloudflared tunnel token remotedesk  (semua --set dalam satu perintah)
-RemoteDesk-Host.exe --set tunnel_token=eyJh... --set tunnel_hostname=remote.domainkamu.com --set password=password-host-linux
+cloudflared.exe tunnel login
+cloudflared.exe tunnel token remotedesk
+:: semua --set dalam SATU perintah; mode penuh langsung memakai config baru
+RemoteDesk-Host.exe --set tunnel_token=eyJh... --set tunnel_hostname=remote.domainkamu.com
 ```
 
 <details>
@@ -111,13 +120,13 @@ RemoteDesk-Host.exe --set tunnel_token=eyJh... --set tunnel_hostname=remote.doma
 | Encode | AMD AMF · NVIDIA NVENC · Intel QSV · Media Foundation · x264 (dipilih otomatis, dicoba berurutan) |
 | Suara | WASAPI loopback → Opus 10 ms |
 | Input | `SendInput` dengan scancode (Win, Alt+Tab, media key ikut) |
-| Lainnya | clipboard Win32, cegah sleep selama terhubung, autostart `HKCU\…\Run` (tanpa admin) |
-| Perintah | `--show-config` · `--list-monitors` · `--set kunci=nilai` · `--console` · `--autostart on/off` · `--stop` |
-| Config & log | `%APPDATA%\RemoteDesk\config.json`, `host.log` |
+| Mode penuh | service `RemoteDeskHost` (SYSTEM) → worker SYSTEM di session layar, ikut pindah desktop Default ⇄ Winlogon; Ctrl+Alt+Del lewat `SendSAS` |
+| Lainnya | clipboard Win32, cegah sleep selama terhubung |
+| Perintah | `--show-config` · `--list-monitors` · `--set kunci=nilai` · `--install-service` · `--uninstall-service` · `--console` |
+| Config & log | mode penuh: `C:\ProgramData\RemoteDesk` · mode biasa: `%APPDATA%\RemoteDesk` |
 
-Batasan tanpa admin: layar kunci (Win+L) dan dialog UAC tidak ikut terekam/terklik, jendela yang
-*Run as administrator* tidak bisa dikendalikan, dan host jalan setelah login (aktifkan login otomatis
-lewat `netplwiz` kalau PC sering restart).
+Kalau memilih **No** (mode biasa, tanpa admin): host jalan setelah login, layar kunci/UAC/aplikasi admin
+tidak bisa di-remote.
 </details>
 
 ### 1b · PC rumah dengan Arch Linux (host)
@@ -285,13 +294,13 @@ jadi jalan di jaringan kantor yang ketat sekalipun.
 <details>
 <summary><b>PC rumah harus menyala terus?</b></summary>
 
-Ya, dan harus sudah login. Selama ada klien terhubung, host mencegah PC tidur. Di Linux layar boleh terkunci (password lock screen bisa diketik dari jarak jauh); di Windows jangan dikunci, karena layar kunci tidak bisa direkam tanpa hak admin.
+Ya. Selama ada klien terhubung, host mencegah PC tidur. Di Windows mode penuh PC boleh terkunci bahkan belum login (setelah restart): layar kunci terlihat dan PIN/password bisa diketik dari jauh. Di mode biasa Windows jangan dikunci. Di Linux layar boleh terkunci (password lock screen bisa diketik dari jarak jauh).
 </details>
 
 <details>
 <summary><b>Ctrl+Alt+Del dan Win+L tidak terkirim?</b></summary>
 
-Dua kombinasi itu selalu dipegang Windows sendiri dan tidak bisa dicegat aplikasi biasa.
+Dua kombinasi itu selalu dipegang Windows PC kantor sendiri. Pakai tombol **Ctrl+Alt+Del** / **🔒** di toolbar, atau Ctrl+Alt+Shift+End / Ctrl+Alt+Shift+L (host Windows mode penuh).
 </details>
 
 <details>

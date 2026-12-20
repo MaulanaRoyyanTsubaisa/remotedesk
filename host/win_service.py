@@ -1,0 +1,592 @@
+"""Mode service Windows ("mode penuh"), cara kerjanya sama seperti RustDesk/Parsec/AnyDesk:
+
+    Service "RemoteDeskHost" (SYSTEM, session 0, jalan sejak boot sebelum login)
+      |- cloudflared (tunnel tetap hidup walau worker diganti)
+      |- worker = RemoteDesk-Host.exe --worker, dijalankan sebagai SYSTEM DI SESSION LAYAR
+           (CreateProcessAsUser + token SYSTEM yang session-nya diganti)
+           -> bisa merekam & mengetik di desktop "Winlogon": layar kunci, login setelah restart,
+              jendela UAC, Ctrl+Alt+Del; dan mengendalikan aplikasi admin (integritas SYSTEM)
+
+Worker minta Ctrl+Alt+Del / kunci layar ke service lewat event bernama (hanya SYSTEM yang boleh).
+"""
+import ctypes
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes as W
+from pathlib import Path
+
+import plat_windows as P
+
+log = P.log
+kernel32, user32 = P.kernel32, P.user32
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+userenv = ctypes.WinDLL("userenv", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+SERVICE_NAME = P.SERVICE_NAME
+INSTALL_DIR = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "RemoteDesk"
+DATA_DIR = P.DATA_DIR
+FILES = ("RemoteDesk-Host.exe", "ffmpeg.exe", "cloudflared.exe", "BACA-SAYA.txt")
+FW_RULE = "RemoteDesk Host"
+
+EV_SAS, EV_LOCK, EV_RELOAD = P.EV_SAS, P.EV_LOCK, P.EV_RELOAD
+INVALID_SESSION = 0xFFFFFFFF
+
+kernel32.GetCurrentProcess.restype = W.HANDLE
+kernel32.CreateJobObjectW.restype = W.HANDLE
+kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, W.LPCWSTR)
+kernel32.SetInformationJobObject.argtypes = (W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD)
+kernel32.AssignProcessToJobObject.argtypes = (W.HANDLE, W.HANDLE)
+kernel32.TerminateJobObject.argtypes = (W.HANDLE, W.UINT)
+kernel32.ResumeThread.argtypes = (W.HANDLE,)
+kernel32.CloseHandle.argtypes = (W.HANDLE,)
+kernel32.WTSGetActiveConsoleSessionId.restype = W.DWORD
+kernel32.WaitForMultipleObjects.argtypes = (W.DWORD, ctypes.POINTER(W.HANDLE), W.BOOL, W.DWORD)
+kernel32.WaitForMultipleObjects.restype = W.DWORD
+kernel32.GetExitCodeProcess.argtypes = (W.HANDLE, ctypes.POINTER(W.DWORD))
+kernel32.ResetEvent.argtypes = (W.HANDLE,)
+advapi32.OpenProcessToken.argtypes = (W.HANDLE, W.DWORD, ctypes.POINTER(W.HANDLE))
+advapi32.DuplicateTokenEx.argtypes = (W.HANDLE, W.DWORD, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                      ctypes.POINTER(W.HANDLE))
+advapi32.SetTokenInformation.argtypes = (W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD)
+advapi32.CreateProcessAsUserW.argtypes = (W.HANDLE, W.LPCWSTR, W.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+                                          W.BOOL, W.DWORD, ctypes.c_void_p, W.LPCWSTR, ctypes.c_void_p,
+                                          ctypes.c_void_p)
+advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+    W.LPCWSTR, W.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)
+advapi32.OpenSCManagerW.restype = W.HANDLE
+advapi32.OpenSCManagerW.argtypes = (W.LPCWSTR, W.LPCWSTR, W.DWORD)
+advapi32.OpenServiceW.restype = W.HANDLE
+advapi32.OpenServiceW.argtypes = (W.HANDLE, W.LPCWSTR, W.DWORD)
+advapi32.CloseServiceHandle.argtypes = (W.HANDLE,)
+wtsapi32.WTSQueryUserToken.argtypes = (W.ULONG, ctypes.POINTER(W.HANDLE))
+wtsapi32.WTSQuerySessionInformationW.argtypes = (W.HANDLE, W.DWORD, ctypes.c_int,
+                                                 ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(W.DWORD))
+wtsapi32.WTSFreeMemory.argtypes = (ctypes.c_void_p,)
+userenv.GetUserProfileDirectoryW.argtypes = (W.HANDLE, W.LPWSTR, ctypes.POINTER(W.DWORD))
+shell32.IsUserAnAdmin.restype = W.BOOL
+
+
+def is_admin():
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def self_cmd(*args):
+    """Perintah untuk menjalankan program ini lagi (exe PyInstaller atau python + skrip)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    return [sys.executable, str(Path(__file__).resolve().with_name("remotedesk_host.py")), *args]
+
+
+# =====================================================================
+# Status service
+# =====================================================================
+class SERVICE_STATUS(ctypes.Structure):
+    _fields_ = [("dwServiceType", W.DWORD), ("dwCurrentState", W.DWORD), ("dwControlsAccepted", W.DWORD),
+                ("dwWin32ExitCode", W.DWORD), ("dwServiceSpecificExitCode", W.DWORD),
+                ("dwCheckPoint", W.DWORD), ("dwWaitHint", W.DWORD)]
+
+
+advapi32.QueryServiceStatus.argtypes = (W.HANDLE, ctypes.POINTER(SERVICE_STATUS))
+
+
+def service_state():
+    """None = belum dipasang, selain itu: 1 stopped, 2 starting, 3 stopping, 4 running."""
+    scm = advapi32.OpenSCManagerW(None, None, 0x0001)
+    if not scm:
+        return None
+    try:
+        svc = advapi32.OpenServiceW(scm, SERVICE_NAME, 0x0004)
+        if not svc:
+            return None
+        try:
+            st = SERVICE_STATUS()
+            if advapi32.QueryServiceStatus(svc, ctypes.byref(st)):
+                return st.dwCurrentState
+            return None
+        finally:
+            advapi32.CloseServiceHandle(svc)
+    finally:
+        advapi32.CloseServiceHandle(scm)
+
+
+# =====================================================================
+# Pasang / copot (butuh admin; dari klik dua kali otomatis minta izin UAC)
+# =====================================================================
+class SHELLEXECUTEINFOW(ctypes.Structure):
+    _fields_ = [("cbSize", W.DWORD), ("fMask", W.ULONG), ("hwnd", W.HWND), ("lpVerb", W.LPCWSTR),
+                ("lpFile", W.LPCWSTR), ("lpParameters", W.LPCWSTR), ("lpDirectory", W.LPCWSTR),
+                ("nShow", ctypes.c_int), ("hInstApp", W.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                ("lpClass", W.LPCWSTR), ("hkeyClass", W.HKEY), ("dwHotKey", W.DWORD),
+                ("hIconOrMonitor", W.HANDLE), ("hProcess", W.HANDLE)]
+
+
+shell32.ShellExecuteExW.argtypes = (ctypes.POINTER(SHELLEXECUTEINFOW),)
+
+
+def run_elevated(args):
+    """Jalankan diri sendiri sebagai admin (muncul dialog UAC) lalu tunggu. Kembali exit code / None kalau ditolak."""
+    cmd = self_cmd(*args)
+    info = SHELLEXECUTEINFOW(cbSize=ctypes.sizeof(SHELLEXECUTEINFOW), fMask=0x40 | 0x100,  # NOCLOSEPROCESS|NOASYNC
+                             lpVerb="runas", lpFile=cmd[0], lpParameters=subprocess.list2cmdline(cmd[1:]),
+                             nShow=0)
+    if not shell32.ShellExecuteExW(ctypes.byref(info)) or not info.hProcess:
+        return None
+    kernel32.WaitForSingleObject(info.hProcess, 0xFFFFFFFF)
+    code = W.DWORD()
+    kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+    kernel32.CloseHandle(info.hProcess)
+    return code.value
+
+
+def _run(cmd, check=False):
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", creationflags=P.CREATE_NO_WINDOW)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:3])}: {(r.stdout + r.stderr).strip()[-300:]}")
+    return r
+
+
+def _wait_state(want, timeout=20):
+    t = time.monotonic() + timeout
+    while time.monotonic() < t:
+        if service_state() in want:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def _reg_set(path, name, value):
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
+        winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(value))
+
+
+def _reg_del(path, name):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
+            winreg.DeleteValue(k, name)
+    except OSError:
+        pass
+
+
+POL_SYSTEM = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+POL_WU = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
+POL_AU = POL_WU + r"\AU"
+
+
+def install(user_conf=None, for_user=None, port=8765):
+    """Pasang/perbarui service. Kembali daftar langkah yang dikerjakan (untuk ditampilkan)."""
+    done = []
+    if not is_admin():
+        raise PermissionError("butuh hak admin")
+    if service_state() is not None:
+        _run(["sc.exe", "stop", SERVICE_NAME])
+        _wait_state({1, None})
+    # versi biasa (per pengguna) dimatikan supaya port tidak bentrok
+    P.signal_stop_other()
+    try:
+        P.set_autostart(False)
+    except OSError:
+        pass
+
+    # 1. salin program ke Program Files (exe yang dijalankan SYSTEM tidak boleh bisa diubah pengguna biasa)
+    if getattr(sys, "frozen", False):
+        src = Path(sys.executable).resolve().parent
+        INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+        if src != INSTALL_DIR.resolve():
+            for name in FILES:
+                s = src / name if name != "RemoteDesk-Host.exe" else Path(sys.executable).resolve()
+                if not s.is_file():
+                    continue
+                for i in range(10):
+                    try:
+                        shutil.copy2(s, INSTALL_DIR / name)
+                        break
+                    except PermissionError:
+                        time.sleep(0.5)
+                else:
+                    raise RuntimeError(f"gagal menyalin {name} (masih dipakai?)")
+        exe_cmd = [str(INSTALL_DIR / "RemoteDesk-Host.exe")]
+        done.append(f"Program disalin ke {INSTALL_DIR}")
+    else:
+        exe_cmd = self_cmd()
+
+    # 2. config bersama di ProgramData, hanya SYSTEM, Administrators dan pemilik PC yang bisa baca (ada password)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    cfg = DATA_DIR / "config.json"
+    if not cfg.exists() and user_conf and Path(user_conf).is_file():
+        shutil.copy2(user_conf, cfg)
+        done.append("Config lama (password, tunnel) dipindah ke mode penuh")
+    grants = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]
+    if for_user:
+        grants.append(f"{for_user}:(OI)(CI)M")
+    _run(["icacls", str(DATA_DIR), "/inheritance:r", "/grant:r", *grants])
+
+    # 3. Ctrl+Alt+Del dari service diizinkan
+    _reg_set(POL_SYSTEM, "SoftwareSASGeneration", 1)
+    done.append("Ctrl+Alt+Del jarak jauh diizinkan")
+
+    # 4. jangan restart sendiri / sleep
+    _reg_set(POL_AU, "NoAutoRebootWithLoggedOnUsers", 1)
+    _reg_set(POL_WU, "SetActiveHours", 1)
+    _reg_set(POL_WU, "ActiveHoursStart", 6)
+    _reg_set(POL_WU, "ActiveHoursEnd", 23)
+    for k in ("standby-timeout-ac", "hibernate-timeout-ac"):
+        _run(["powercfg", "/change", k, "0"])
+    done.append("Windows Update tidak restart otomatis saat ada yang login (jam aktif 06.00-23.00)")
+    done.append("Sleep & hibernate dimatikan (saat dicolok listrik)")
+
+    # 5. firewall untuk akses LAN (internet lewat tunnel tidak butuh ini)
+    _run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FW_RULE}"])
+    _run(["netsh", "advfirewall", "firewall", "add", "rule", f"name={FW_RULE}", "dir=in", "action=allow",
+          "protocol=TCP", f"localport={port}", "profile=private,domain"])
+
+    # 6. service: otomatis sejak boot, hidup lagi kalau mati
+    bin_path = subprocess.list2cmdline(exe_cmd + ["--service"])
+    if service_state() is None:
+        _run(["sc.exe", "create", SERVICE_NAME, "binPath=", bin_path, "start=", "auto",
+              "DisplayName=", "RemoteDesk Host"], check=True)
+    else:
+        _run(["sc.exe", "config", SERVICE_NAME, "binPath=", bin_path, "start=", "auto"], check=True)
+    _run(["sc.exe", "description", SERVICE_NAME,
+          "Remote desktop RemoteDesk: layar, suara, keyboard & mouse, termasuk layar kunci dan UAC."])
+    _run(["sc.exe", "failure", SERVICE_NAME, "reset=", "86400", "actions=",
+          "restart/2000/restart/5000/restart/10000"])
+    _run(["sc.exe", "start", SERVICE_NAME], check=True)
+    if not _wait_state({4}, 30):
+        raise RuntimeError("service tidak mau jalan, lihat " + str(DATA_DIR / "service.log"))
+    done.append("Service RemoteDeskHost aktif (jalan sejak PC menyala, sebelum login)")
+    return done
+
+
+def uninstall(user_conf=None):
+    if not is_admin():
+        raise PermissionError("butuh hak admin")
+    if service_state() is not None:
+        _run(["sc.exe", "stop", SERVICE_NAME])
+        _wait_state({1, None})
+        _run(["sc.exe", "delete", SERVICE_NAME])
+    _run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FW_RULE}"])
+    _reg_del(POL_SYSTEM, "SoftwareSASGeneration")
+    _reg_del(POL_AU, "NoAutoRebootWithLoggedOnUsers")
+    for n in ("SetActiveHours", "ActiveHoursStart", "ActiveHoursEnd"):
+        _reg_del(POL_WU, n)
+    # config dikembalikan ke mode biasa supaya password tetap sama
+    cfg = DATA_DIR / "config.json"
+    if user_conf and cfg.is_file():
+        Path(user_conf).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cfg, user_conf)
+    me = Path(sys.executable).resolve()
+    if INSTALL_DIR.is_dir() and INSTALL_DIR.resolve() not in me.parents:
+        shutil.rmtree(INSTALL_DIR, ignore_errors=True)
+
+
+# =====================================================================
+# Service (SCM) lewat ctypes
+# =====================================================================
+SERVICE_MAIN = ctypes.WINFUNCTYPE(None, W.DWORD, ctypes.POINTER(W.LPWSTR))
+HANDLER_EX = ctypes.WINFUNCTYPE(W.DWORD, W.DWORD, W.DWORD, ctypes.c_void_p, ctypes.c_void_p)
+
+
+class SERVICE_TABLE_ENTRYW(ctypes.Structure):
+    _fields_ = [("lpServiceName", W.LPWSTR), ("lpServiceProc", SERVICE_MAIN)]
+
+
+advapi32.StartServiceCtrlDispatcherW.argtypes = (ctypes.POINTER(SERVICE_TABLE_ENTRYW),)
+advapi32.RegisterServiceCtrlHandlerExW.restype = W.HANDLE
+advapi32.RegisterServiceCtrlHandlerExW.argtypes = (W.LPCWSTR, HANDLER_EX, ctypes.c_void_p)
+advapi32.SetServiceStatus.argtypes = (W.HANDLE, ctypes.POINTER(SERVICE_STATUS))
+
+_keep = []  # callback ctypes harus tetap hidup
+
+
+def run_service(make_tunnel):
+    """Dipanggil dengan --service (oleh SCM). make_tunnel() -> objek .start()/.stop() untuk cloudflared."""
+    stop = threading.Event()
+    status = SERVICE_STATUS(dwServiceType=0x10)  # SERVICE_WIN32_OWN_PROCESS
+    h = [None]
+
+    def set_state(state, accept=0, wait=0):
+        status.dwCurrentState, status.dwControlsAccepted, status.dwWaitHint = state, accept, wait
+        status.dwCheckPoint += 1
+        if h[0]:
+            advapi32.SetServiceStatus(h[0], ctypes.byref(status))
+
+    def handler(ctrl, evtype, evdata, ctx):
+        if ctrl in (1, 5):  # STOP, SHUTDOWN
+            set_state(3, 0, 10000)
+            stop.set()
+        return 0
+
+    def main(argc, argv):
+        h[0] = advapi32.RegisterServiceCtrlHandlerExW(SERVICE_NAME, handler_cb, None)
+        set_state(4, 0x1 | 0x4)  # RUNNING, terima STOP & SHUTDOWN
+        try:
+            Supervisor(stop, make_tunnel).run()
+        except Exception as ex:
+            log("Service error:", repr(ex))
+            status.dwWin32ExitCode = 1064
+        set_state(1)
+
+    handler_cb, main_cb = HANDLER_EX(handler), SERVICE_MAIN(main)
+    _keep.extend([handler_cb, main_cb])
+    table = (SERVICE_TABLE_ENTRYW * 2)(SERVICE_TABLE_ENTRYW(SERVICE_NAME, main_cb), SERVICE_TABLE_ENTRYW())
+    if not advapi32.StartServiceCtrlDispatcherW(table):
+        err = ctypes.get_last_error()
+        if err == 1063:  # dijalankan manual, bukan oleh SCM: jalan di depan (untuk uji)
+            log("Bukan dari SCM: supervisor jalan langsung (Ctrl+C untuk berhenti)")
+            Supervisor(stop, make_tunnel).run()
+        else:
+            raise OSError(err, "StartServiceCtrlDispatcher gagal")
+
+
+# =====================================================================
+# Supervisor: worker di session layar, ikut pindah kalau session berganti
+# =====================================================================
+class SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("nLength", W.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p), ("bInheritHandle", W.BOOL)]
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [("cb", W.DWORD), ("lpReserved", W.LPWSTR), ("lpDesktop", W.LPWSTR), ("lpTitle", W.LPWSTR),
+                ("dwX", W.DWORD), ("dwY", W.DWORD), ("dwXSize", W.DWORD), ("dwYSize", W.DWORD),
+                ("dwXCountChars", W.DWORD), ("dwYCountChars", W.DWORD), ("dwFillAttribute", W.DWORD),
+                ("dwFlags", W.DWORD), ("wShowWindow", W.WORD), ("cbReserved2", W.WORD),
+                ("lpReserved2", ctypes.c_void_p), ("hStdInput", W.HANDLE), ("hStdOutput", W.HANDLE),
+                ("hStdError", W.HANDLE)]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", W.HANDLE), ("hThread", W.HANDLE), ("dwProcessId", W.DWORD), ("dwThreadId", W.DWORD)]
+
+
+class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", W.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", W.DWORD),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", W.DWORD), ("SchedulingClass", W.DWORD)]
+
+
+class IO_COUNTERS(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+
+class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("Basic", JOBOBJECT_BASIC_LIMIT_INFORMATION), ("Io", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+def kill_on_close_job():
+    """Job: kalau handle-nya ditutup / pemiliknya mati, semua proses di dalamnya ikut mati (ffmpeg dll.)."""
+    job = kernel32.CreateJobObjectW(None, None)
+    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    return job
+
+
+def named_event(name, sddl):
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+    kernel32.CreateEventW.argtypes = (ctypes.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR)
+    h = kernel32.CreateEventW(ctypes.byref(sa), False, False, name)  # auto-reset
+    if not h:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return h
+
+
+def session_user(sid):
+    buf, n = ctypes.c_void_p(), W.DWORD()
+    if not wtsapi32.WTSQuerySessionInformationW(None, sid, 5, ctypes.byref(buf), ctypes.byref(n)):  # WTSUserName
+        return ""
+    try:
+        return ctypes.wstring_at(buf.value) if buf.value else ""
+    finally:
+        wtsapi32.WTSFreeMemory(buf)
+
+
+def user_profile(sid):
+    tok = W.HANDLE()
+    if not wtsapi32.WTSQueryUserToken(sid, ctypes.byref(tok)):
+        return None
+    try:
+        buf, n = ctypes.create_unicode_buffer(520), W.DWORD(520)
+        if userenv.GetUserProfileDirectoryW(tok, buf, ctypes.byref(n)):
+            return buf.value
+    finally:
+        kernel32.CloseHandle(tok)
+    return None
+
+
+def _env_block(extra):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI", "_MEIPASS"))}
+    env.update(extra)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # exe onefile baru: ekstrak sendiri, jangan pakai folder induk
+    s = "".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())) + "\0"
+    return ctypes.create_unicode_buffer(s, len(s))
+
+
+def spawn_in_session(sid, cmd, env_extra=None, token=None, desktop="winsta0\\default", job=None):
+    """Jalankan cmd di session `sid`. token None = salinan token SYSTEM milik service."""
+    own = token is None
+    if own:
+        cur = W.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0xF01FF, ctypes.byref(cur)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        token = W.HANDLE()
+        ok = advapi32.DuplicateTokenEx(cur, 0x02000000, None, 2, 1, ctypes.byref(token))  # Impersonation, Primary
+        kernel32.CloseHandle(cur)
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        s = W.DWORD(sid)
+        if not advapi32.SetTokenInformation(token, 12, ctypes.byref(s), 4):  # TokenSessionId
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(token)
+            raise ctypes.WinError(err)
+    si = STARTUPINFOW(cb=ctypes.sizeof(STARTUPINFOW), lpDesktop=desktop)
+    pi = PROCESS_INFORMATION()
+    line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+    env = _env_block(env_extra or {})
+    flags = 0x08000000 | 0x00000004 | 0x00000400  # NO_WINDOW | SUSPENDED | UNICODE_ENVIRONMENT
+    try:
+        if not advapi32.CreateProcessAsUserW(token, None, line, None, None, False, flags, env, None,
+                                             ctypes.byref(si), ctypes.byref(pi)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        if own:
+            kernel32.CloseHandle(token)
+    if job:
+        kernel32.AssignProcessToJobObject(job, pi.hProcess)
+    kernel32.ResumeThread(pi.hThread)
+    kernel32.CloseHandle(pi.hThread)
+    return pi.hProcess, pi.dwProcessId
+
+
+def _alive(hproc):
+    if not hproc:
+        return False
+    code = W.DWORD()
+    kernel32.GetExitCodeProcess(hproc, ctypes.byref(code))
+    return code.value == 259  # STILL_ACTIVE
+
+
+class Supervisor:
+    def __init__(self, stop, make_tunnel):
+        self.stop = stop
+        self.make_tunnel = make_tunnel
+        self.worker = None      # (hProcess, job, session, user)
+        self.fast_fails = 0
+        self.started = 0
+
+    def start_worker(self, sid, user):
+        prof = user_profile(sid) if user else None
+        home = prof or os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"))
+        job = kill_on_close_job()
+        h, pid = spawn_in_session(sid, self_cmd("--worker"), {
+            "REMOTEDESK_CONF": str(DATA_DIR), "REMOTEDESK_HOME": home, "REMOTEDESK_USER": user or ""}, job=job)
+        self.worker = (h, job, sid, user)
+        self.started = time.monotonic()
+        log(f"Worker jalan di session {sid} (pengguna: {user or 'belum login'}, pid {pid})")
+
+    def stop_worker(self, why):
+        if not self.worker:
+            return
+        h, job, sid, _ = self.worker
+        log(f"Worker session {sid} dihentikan: {why}")
+        kernel32.TerminateJobObject(job, 0)
+        kernel32.CloseHandle(job)
+        kernel32.CloseHandle(h)
+        self.worker = None
+
+    def lock(self, sid):
+        tok = W.HANDLE()
+        if not wtsapi32.WTSQueryUserToken(sid, ctypes.byref(tok)):
+            log("Kunci layar: tidak ada pengguna login")
+            return
+        try:
+            exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "rundll32.exe")
+            h, _ = spawn_in_session(sid, [exe, "user32.dll,LockWorkStation"], token=tok)
+            kernel32.CloseHandle(h)
+            log("Layar dikunci (permintaan klien)")
+        except OSError as ex:
+            log("Kunci layar gagal:", ex)
+        finally:
+            kernel32.CloseHandle(tok)
+
+    def sas(self):
+        try:
+            ctypes.WinDLL("sas").SendSAS(False)
+            log("Ctrl+Alt+Del dikirim")
+        except Exception as ex:
+            log("SendSAS gagal:", ex)
+
+    def run(self):
+        log("=" * 50)
+        log("Service RemoteDesk mulai, data:", DATA_DIR)
+        # semua anak (worker, ffmpeg, cloudflared) ikut mati kalau service mati mendadak
+        self.job_all = kill_on_close_job()
+        kernel32.AssignProcessToJobObject(self.job_all, kernel32.GetCurrentProcess())
+        evs = [named_event(EV_SAS, "D:(A;;GA;;;SY)"), named_event(EV_LOCK, "D:(A;;GA;;;SY)"),
+               named_event(EV_RELOAD, "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;IU)")]
+        arr = (W.HANDLE * 3)(*evs)
+        tunnel = self.make_tunnel()
+        tunnel.start()
+        while not self.stop.is_set():
+            sid = kernel32.WTSGetActiveConsoleSessionId()
+            if sid != INVALID_SESSION:
+                user = session_user(sid)
+                if self.worker:
+                    h, _, wsid, wuser = self.worker
+                    if not _alive(h):
+                        quick = time.monotonic() - self.started < 15
+                        self.fast_fails = self.fast_fails + 1 if quick else 0
+                        self.stop_worker("berhenti sendiri")
+                    elif wsid != sid:
+                        self.stop_worker(f"session layar pindah ke {sid}")
+                    elif wuser != user:
+                        self.stop_worker(f"pengguna berganti ({wuser or '-'} -> {user or '-'})")
+                if not self.worker:
+                    wait = min(2 ** self.fast_fails, 30) if self.fast_fails else 0
+                    if time.monotonic() - self.started >= wait:
+                        try:
+                            self.start_worker(sid, user)
+                        except OSError as ex:
+                            log("Gagal menjalankan worker:", ex)
+                            self.fast_fails += 1
+                            self.started = time.monotonic()
+            r = kernel32.WaitForMultipleObjects(3, arr, False, 500)
+            if r == 0:
+                self.sas()
+            elif r == 1 and sid != INVALID_SESSION:
+                self.lock(sid)
+            elif r == 2:
+                log("Config berubah: tunnel & worker dimulai ulang")
+                tunnel.stop()
+                self.stop_worker("config berubah")
+                self.fast_fails = 0
+                tunnel = self.make_tunnel()
+                tunnel.start()
+        log("Service berhenti")
+        tunnel.stop()
+        self.stop_worker("service berhenti")
+
+
+def signal_event(name):
+    h = kernel32.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+    if not h:
+        return False
+    kernel32.SetEvent(h)
+    kernel32.CloseHandle(h)
+    return True

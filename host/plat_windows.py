@@ -1,4 +1,5 @@
-"""Backend Windows 10/11: tanpa instal, tanpa admin.
+"""Backend Windows 10/11. Bisa jalan biasa (tanpa admin) atau sebagai worker service SYSTEM
+("mode penuh", lihat win_service.py): layar kunci, UAC, aplikasi admin, Ctrl+Alt+Del.
 
 - Layar  : Desktop Duplication (ffmpeg `ddagrab`, tetap di GPU) -> H.264 di GPU
            (AMD AMF / NVIDIA NVENC / Intel QSV / Media Foundation, cadangan x264)
@@ -42,12 +43,34 @@ except Exception:
         pass
 
 
-def config_dir():
+SERVICE_NAME = "RemoteDeskHost"
+DATA_DIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "RemoteDesk"
+EV_SAS, EV_LOCK, EV_RELOAD = "Global\\RemoteDeskSAS", "Global\\RemoteDeskLock", "Global\\RemoteDeskReload"
+SERVICE_MODE = False   # True di dalam worker service (SYSTEM)
+
+
+def service_installed():
+    import winreg
+    try:
+        winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\" + SERVICE_NAME).Close()
+        return True
+    except OSError:
+        return False
+
+
+def user_config_dir():
     return Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "RemoteDesk"
 
 
+def config_dir():
+    if os.environ.get("REMOTEDESK_CONF"):
+        return Path(os.environ["REMOTEDESK_CONF"])
+    return DATA_DIR if service_installed() else user_config_dir()
+
+
 def home_dir():
-    return Path.home()
+    """Folder home pengguna yang sedang login (worker service jalan sebagai SYSTEM)."""
+    return Path(os.environ.get("REMOTEDESK_HOME") or Path.home())
 
 
 def app_dirs():
@@ -284,6 +307,232 @@ def virtual_screen():
 
 
 # =====================================================================
+# Desktop aktif (Default / Winlogon = layar kunci, UAC, Ctrl+Alt+Del) untuk worker service
+# =====================================================================
+user32.OpenInputDesktop.restype = W.HANDLE
+user32.OpenInputDesktop.argtypes = (W.DWORD, W.BOOL, W.DWORD)
+user32.GetUserObjectInformationW.argtypes = (W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD,
+                                             ctypes.POINTER(W.DWORD))
+user32.SetThreadDesktop.argtypes = (W.HANDLE,)
+user32.CloseDesktop.argtypes = (W.HANDLE,)
+_desktop = "Default"
+
+
+def input_desktop_name():
+    h = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+    if not h:
+        return None
+    try:
+        buf, n = ctypes.create_unicode_buffer(64), W.DWORD()
+        if user32.GetUserObjectInformationW(h, 2, buf, ctypes.sizeof(buf), ctypes.byref(n)):  # UOI_NAME
+            return buf.value
+        return None
+    finally:
+        user32.CloseDesktop(h)
+
+
+def current_desktop():
+    return _desktop
+
+
+def watch_desktop(callback):
+    """Panggil callback(nama) setiap desktop input berganti (hanya mode service)."""
+    global _desktop
+    if not SERVICE_MODE:
+        return
+    _desktop = input_desktop_name() or "Default"
+
+    def run():
+        global _desktop
+        while True:
+            time.sleep(0.2)
+            name = input_desktop_name()
+            if name and name != _desktop:
+                _desktop = name
+                callback(name)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def caps():
+    """Kemampuan tambahan yang ditampilkan klien sebagai tombol."""
+    return ["lock", "sas"] if SERVICE_MODE else ["lock"]
+
+
+def _signal(name):
+    h = kernel32.OpenEventW(0x0002, False, name)
+    if not h:
+        return False
+    kernel32.SetEvent(h)
+    kernel32.CloseHandle(h)
+    return True
+
+
+def lock_screen():
+    if SERVICE_MODE:
+        return _signal(EV_LOCK)
+    return bool(user32.LockWorkStation())
+
+
+def send_sas():
+    if not SERVICE_MODE:
+        log("Ctrl+Alt+Del butuh mode penuh (service)")
+        return False
+    return _signal(EV_SAS)
+
+
+class _SA(ctypes.Structure):
+    _fields_ = [("nLength", W.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p), ("bInheritHandle", W.BOOL)]
+
+
+class _SI(ctypes.Structure):
+    _fields_ = [("cb", W.DWORD), ("lpReserved", W.LPWSTR), ("lpDesktop", W.LPWSTR), ("lpTitle", W.LPWSTR),
+                ("dwX", W.DWORD), ("dwY", W.DWORD), ("dwXSize", W.DWORD), ("dwYSize", W.DWORD),
+                ("dwXCountChars", W.DWORD), ("dwYCountChars", W.DWORD), ("dwFillAttribute", W.DWORD),
+                ("dwFlags", W.DWORD), ("wShowWindow", W.WORD), ("cbReserved2", W.WORD),
+                ("lpReserved2", ctypes.c_void_p), ("hStdInput", W.HANDLE), ("hStdOutput", W.HANDLE),
+                ("hStdError", W.HANDLE)]
+
+
+class _SIEX(ctypes.Structure):
+    _fields_ = [("StartupInfo", _SI), ("lpAttributeList", ctypes.c_void_p)]
+
+
+class _PI(ctypes.Structure):
+    _fields_ = [("hProcess", W.HANDLE), ("hThread", W.HANDLE), ("dwProcessId", W.DWORD), ("dwThreadId", W.DWORD)]
+
+
+kernel32.CreatePipe.argtypes = (ctypes.POINTER(W.HANDLE), ctypes.POINTER(W.HANDLE), ctypes.c_void_p, W.DWORD)
+kernel32.SetHandleInformation.argtypes = (W.HANDLE, W.DWORD, W.DWORD)
+kernel32.CreateFileW.restype = W.HANDLE
+kernel32.CreateFileW.argtypes = (W.LPCWSTR, W.DWORD, W.DWORD, ctypes.c_void_p, W.DWORD, W.DWORD, W.HANDLE)
+kernel32.InitializeProcThreadAttributeList.argtypes = (ctypes.c_void_p, W.DWORD, W.DWORD,
+                                                       ctypes.POINTER(ctypes.c_size_t))
+kernel32.UpdateProcThreadAttribute.argtypes = (ctypes.c_void_p, W.DWORD, ctypes.c_size_t, ctypes.c_void_p,
+                                               ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p)
+kernel32.DeleteProcThreadAttributeList.argtypes = (ctypes.c_void_p,)
+kernel32.CreateProcessW.argtypes = (W.LPCWSTR, W.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, W.BOOL, W.DWORD,
+                                    ctypes.c_void_p, W.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p)
+kernel32.GetExitCodeProcess.argtypes = (W.HANDLE, ctypes.POINTER(W.DWORD))
+kernel32.TerminateProcess.argtypes = (W.HANDLE, W.UINT)
+kernel32.CloseHandle.argtypes = (W.HANDLE,)
+
+
+class DeskProc:
+    """Seperti subprocess.Popen (pipe stdout/stderr, stdin opsional) tapi di desktop tertentu,
+    mis. "winsta0\\Winlogon" supaya ffmpeg bisa merekam layar kunci / UAC."""
+
+    def __init__(self, cmd, desktop, stdin=False):
+        import msvcrt
+        sa = _SA(ctypes.sizeof(_SA), None, True)
+
+        def pipe(parent_reads):
+            r, w = W.HANDLE(), W.HANDLE()
+            if not kernel32.CreatePipe(ctypes.byref(r), ctypes.byref(w), ctypes.byref(sa), 1 << 20):
+                raise ctypes.WinError(ctypes.get_last_error())
+            mine, theirs = (r, w) if parent_reads else (w, r)
+            kernel32.SetHandleInformation(mine, 1, 0)  # ujung milik kita tidak diwariskan
+            return mine.value, theirs.value
+
+        out_r, out_w = pipe(True)
+        err_r, err_w = pipe(True)
+        if stdin:
+            in_w, in_r = pipe(False)
+        else:
+            in_w = None
+            in_r = kernel32.CreateFileW("NUL", 0x80000000, 3, ctypes.byref(sa), 3, 0, None)
+        handles = (W.HANDLE * 3)(in_r, out_w, err_w)
+        size = ctypes.c_size_t()
+        kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        attr = ctypes.create_string_buffer(size.value)
+        kernel32.InitializeProcThreadAttributeList(attr, 1, 0, ctypes.byref(size))
+        kernel32.UpdateProcThreadAttribute(attr, 0, 0x20002, handles, ctypes.sizeof(handles), None, None)
+        si = _SIEX()
+        si.StartupInfo.cb = ctypes.sizeof(_SIEX)
+        si.StartupInfo.lpDesktop = desktop
+        si.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
+        si.StartupInfo.hStdInput, si.StartupInfo.hStdOutput, si.StartupInfo.hStdError = in_r, out_w, err_w
+        si.lpAttributeList = ctypes.cast(attr, ctypes.c_void_p)
+        pi = _PI()
+        line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+        ok = kernel32.CreateProcessW(None, line, None, None, True, CREATE_NO_WINDOW | 0x00080000, None, None,
+                                     ctypes.byref(si), ctypes.byref(pi))
+        err = ctypes.get_last_error()
+        kernel32.DeleteProcThreadAttributeList(attr)
+        for hnd in (in_r, out_w, err_w):
+            kernel32.CloseHandle(hnd)
+        if not ok:
+            for hnd in (out_r, err_r, in_w):
+                if hnd:
+                    kernel32.CloseHandle(hnd)
+            raise ctypes.WinError(err)
+        kernel32.CloseHandle(pi.hThread)
+        self._h, self.pid = pi.hProcess, pi.dwProcessId
+        self.stdout = open(msvcrt.open_osfhandle(out_r, os.O_RDONLY), "rb", buffering=0)
+        self.stderr = open(msvcrt.open_osfhandle(err_r, os.O_RDONLY), "rb", buffering=0)
+        self.stdin = open(msvcrt.open_osfhandle(in_w, 0), "wb", buffering=0) if stdin else None
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and self._h:
+            code = W.DWORD()
+            kernel32.GetExitCodeProcess(self._h, ctypes.byref(code))
+            if code.value != 259:
+                self.returncode = code.value
+        return self.returncode
+
+    def wait(self, timeout=None):
+        ms = 0xFFFFFFFF if timeout is None else int(timeout * 1000)
+        if kernel32.WaitForSingleObject(self._h, ms) == 0x102:
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+        return self.poll()
+
+    def kill(self):
+        if self.poll() is None:
+            kernel32.TerminateProcess(self._h, 1)
+
+    def __del__(self):
+        try:
+            if self._h:
+                kernel32.CloseHandle(self._h)
+                self._h = None
+        except Exception:
+            pass
+
+
+def _ff_popen(cmd):
+    if SERVICE_MODE:
+        return DeskProc(cmd, "winsta0\\" + _desktop)
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            bufsize=0, creationflags=CREATE_NO_WINDOW)
+
+
+def _ff_probe(cmd, timeout=12):
+    """Jalankan ffmpeg sampai selesai. Kembali (ok, baris_error_terakhir)."""
+    p = _ff_popen(cmd)
+    err = []
+
+    def drain(f, keep):
+        try:
+            for ln in f:
+                if keep:
+                    err.append(ln.decode(errors="replace").strip())
+        except (OSError, ValueError):
+            pass
+    ts = [threading.Thread(target=drain, args=(p.stdout, False), daemon=True),
+          threading.Thread(target=drain, args=(p.stderr, True), daemon=True)]
+    for t in ts:
+        t.start()
+    try:
+        p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return False, "timeout"
+    for t in ts:
+        t.join(2)
+    return p.returncode == 0, ([e for e in err if e][-1:] or [""])[0]
+
+
+# =====================================================================
 # Video: ffmpeg ddagrab -> encoder GPU -> FLV (pipe) -> Annex-B per frame
 # =====================================================================
 _ff_filters = None
@@ -382,14 +631,10 @@ class FFVideo:
         for i, (enc, chain, mode) in enumerate(cands):
             cmd = _ff_cmd(mon, chain, mode, _enc_args(enc, self.kbps, self.fps),
                           ["-frames:v", "3", "-f", "null", "-"])
-            try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=12, creationflags=CREATE_NO_WINDOW)
-                ok = r.returncode == 0
-                why = (r.stderr or "").strip().splitlines()[-1:] if not ok else ""
-            except subprocess.TimeoutExpired:
-                ok, why = False, "timeout"
+            ok, why = _ff_probe(cmd)
+            why = "" if ok else why
             log(f"Coba {mode}/{enc:6s} {'OK' if ok else 'gagal'}: {chain.split(',', 1)[-1] if ',' in chain else chain}"
-                + (f" -> {why}" if why else ""))
+                + (f" -> {why}" if why else "") + (f" [desktop {_desktop}]" if SERVICE_MODE else ""))
             if ok:
                 if mode != "gdi":  # GDI bisa "berhasil" saat layar terkunci: jangan dikunci jadi pilihan tetap
                     _chain_cache[key] = i
@@ -401,8 +646,10 @@ class FFVideo:
         self.kind = enc if mode != "gdi" else f"{enc} (gdi)"
         cmd = _ff_cmd(dict(self.mon, fps=self.fps), chain, mode, _enc_args(enc, self.kbps, self.fps),
                       ["-flush_packets", "1", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"])
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                                     bufsize=0, creationflags=CREATE_NO_WINDOW)
+        self.key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps)
+        self.t_start = time.monotonic()
+        self.nframes = 0
+        self.proc = _ff_popen(cmd)
         threading.Thread(target=self._read_err, daemon=True).start()
         threading.Thread(target=self._read_flv, daemon=True).start()
 
@@ -455,9 +702,12 @@ class FFVideo:
                 if key and 7 not in types:
                     au = sps_pps + au
                 if au:
+                    self.nframes += 1
                     self.on_frame(au, key)
         except (EOFError, OSError, ValueError):
             pass
+        if not self.stopped and self.nframes == 0 and time.monotonic() - self.t_start < 8:
+            _chain_cache.pop(self.key, None)  # pilihan yang tersimpan ternyata gagal: uji ulang lain kali
         if not self.stopped:
             self.on_error("ffmpeg berhenti: " + (" | ".join(list(self.err_tail)[-3:]) or "tanpa pesan"))
 
@@ -556,9 +806,33 @@ _VK = {"Pause": 0x13, "AudioVolumeMute": 0xAD, "AudioVolumeDown": 0xAE, "AudioVo
        "MediaTrackNext": 0xB0, "MediaTrackPrevious": 0xB1, "MediaStop": 0xB2, "MediaPlayPause": 0xB3}
 
 
+_inq = None
+
+
+def _input_thread():
+    """Semua SendInput lewat satu thread. Di mode service thread ini pindah ke desktop input yang aktif
+    (SetThreadDesktop), jadi ketikan & klik sampai ke layar kunci / UAC."""
+    attached, hdesk = None, None
+    while True:
+        arr, n = _inq.get()
+        if SERVICE_MODE and attached != _desktop:
+            h = user32.OpenInputDesktop(0, False, 0x10000000)  # GENERIC_ALL
+            if h and user32.SetThreadDesktop(h):
+                if hdesk:
+                    user32.CloseDesktop(hdesk)
+                attached, hdesk = _desktop, h
+            elif h:
+                user32.CloseDesktop(h)
+        user32.SendInput(n, arr, ctypes.sizeof(INPUT))
+
+
 def _send(*inputs):
-    arr = (INPUT * len(inputs))(*inputs)
-    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+    global _inq
+    if _inq is None:
+        import queue
+        _inq = queue.SimpleQueue()
+        threading.Thread(target=_input_thread, daemon=True, name="input").start()
+    _inq.put(((INPUT * len(inputs))(*inputs), len(inputs)))
 
 
 def _mouse(dx=0, dy=0, data=0, flags=0):
@@ -959,3 +1233,10 @@ def autostart_enabled():
             return True
     except OSError:
         return False
+
+
+def release_instance():
+    global _mutex
+    if globals().get("_mutex"):
+        kernel32.CloseHandle(_mutex)
+        _mutex = None
