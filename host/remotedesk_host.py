@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""RemoteDesk host: jalankan di PC rumah (yang mau di-remote).
+"""RemoteDesk host: jalankan di PC rumah (yang mau di-remote). Linux dan Windows.
 
-- Rekam layar (portal Wayland) -> H.264 GPU -> WebSocket
+- Rekam layar -> H.264 GPU -> WebSocket   (Linux: portal Wayland + GStreamer, Windows: DXGI + ffmpeg)
 - Rekam suara PC -> Opus -> WebSocket
-- Terima mouse/keyboard dari klien -> uinput
+- Terima mouse/keyboard dari klien -> uinput (Linux) / SendInput (Windows)
 - Buka jalur internet lewat Cloudflare Tunnel (tanpa port forwarding, tanpa Tailscale)
+
+Semua yang khusus OS ada di plat_linux.py / plat_windows.py; file ini sama untuk keduanya.
 """
 import argparse
 import asyncio
@@ -13,10 +15,8 @@ import json
 import os
 import re
 import secrets
-import shutil
 import signal
 import socket
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,11 +26,17 @@ from aiohttp import web, WSMsgType, ClientSession, ClientTimeout
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import media  # noqa: E402
-import portal  # noqa: E402
-from input_linux import LinuxInput  # noqa: E402
+IS_WIN = sys.platform == "win32"
+if IS_WIN:
+    import plat_windows as plat  # noqa: E402
+else:
+    import plat_linux as plat  # noqa: E402
 
-CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "remotedesk"
+WEB_DIR = HERE / "web"
+if not WEB_DIR.is_dir() and hasattr(sys, "_MEIPASS"):
+    WEB_DIR = Path(sys._MEIPASS) / "web"
+
+CONF_DIR = plat.config_dir()
 CONF_FILE = CONF_DIR / "config.json"
 
 PRESETS = {
@@ -42,17 +48,6 @@ PRESETS = {
 T_VIDEO, T_AUDIO = 1, 2
 UPLOAD_DIR = Path.home() / "Downloads" / "RemoteDesk"
 CHUNK_MAX = 16 << 20
-
-
-def wl_env():
-    """Lingkungan untuk wl-copy/wl-paste (host bisa jalan dari systemd tanpa WAYLAND_DISPLAY)."""
-    env = dict(os.environ)
-    if not env.get("WAYLAND_DISPLAY"):
-        rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-        socks = sorted(p.name for p in rt.glob("wayland-*") if not p.name.endswith(".lock"))
-        if socks:
-            env["WAYLAND_DISPLAY"] = socks[0]
-    return env
 
 
 def safe_path(rel):
@@ -92,6 +87,7 @@ def load_config():
         "tunnel": True,           # Cloudflare Tunnel (akses dari internet)
         "tunnel_name": "",        # named tunnel (alamat tetap); kosong = quick tunnel acak
         "tunnel_hostname": "",    # mis. remote.punyalia.my.id
+        "tunnel_token": "",       # alternatif tunnel_name: hasil `cloudflared tunnel token <nama>` (praktis di Windows)
         "ntfy_topic": "rd-" + secrets.token_hex(12),  # tempat "menitipkan" alamat tunnel terbaru
         "audio_kbps": 128,
     }
@@ -105,68 +101,8 @@ def load_config():
     return cfg
 
 
-def hypr_env():
-    """Pastikan hyprctl bisa jalan walau host dijalankan dari systemd."""
-    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        return
-    rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
-    if rt.is_dir():
-        dirs = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-        if dirs:
-            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = dirs[0].name
-
-
-def screen_geometry(sess, monitor_name):
-    """Kembalikan (layout_rect, capture_rect) dalam koordinat global compositor."""
-    w, h = sess.size
-    if shutil.which("hyprctl"):
-        hypr_env()
-        try:
-            mons = json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
-                                             text=True, timeout=3).stdout)
-            def logical(m):
-                s = m.get("scale", 1) or 1
-                tr = m.get("transform", 0) % 2 == 1
-                mw, mh = (m["height"], m["width"]) if tr else (m["width"], m["height"])
-                return (m["x"], m["y"], round(mw / s), round(mh / s))
-            rects = {m["name"]: logical(m) for m in mons}
-            lx = min(r[0] for r in rects.values()); ly = min(r[1] for r in rects.values())
-            rx = max(r[0] + r[2] for r in rects.values()); ry = max(r[1] + r[3] for r in rects.values())
-            layout = (lx, ly, rx - lx, ry - ly)
-            cap = None
-            if monitor_name and monitor_name in rects:
-                cap = rects[monitor_name]
-            else:
-                same = [r for r in rects.values() if (r[2], r[3]) == (w, h)]
-                if len(same) == 1:
-                    cap = same[0]
-            if cap:
-                return layout, cap
-        except Exception as ex:
-            log("hyprctl gagal:", ex)
-    x, y = getattr(sess, "position", (0, 0))
-    return (x, y, w, h), (x, y, w, h)
-
-
 def list_monitors():
-    """Daftar monitor: [{name, label, w, h}] (Hyprland). Kosong kalau tidak tersedia."""
-    if not shutil.which("hyprctl"):
-        return []
-    hypr_env()
-    try:
-        mons = json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
-                                         text=True, timeout=3).stdout)
-    except Exception:
-        return []
-    out = []
-    for m in mons:
-        make = (m.get("make") or "").replace(" Corporation", "").replace(" Inc.", "").strip()
-        label = f"{make} {m.get('model') or ''}".strip() or m["name"]
-        out.append({"name": m["name"], "label": f"{label} ({m['width']}x{m['height']})",
-                    "desc": f"{m['name']} {m.get('make','')} {m.get('model','')} {m.get('description','')}",
-                    "brand": f"{m.get('make','')} {m.get('model','')}".strip(),
-                    "w": m["width"], "h": m["height"]})
-    return out
+    return plat.list_monitors()
 
 
 def resolve_monitor(pref):
@@ -182,6 +118,11 @@ def resolve_monitor(pref):
         for m in mons:
             if pref.lower() in m["desc"].lower():
                 return m["name"]
+        # cocokkan per kata (mis. config dari Linux "Xiaomi Corporation Mi Monitor" di Windows)
+        words = [w for w in re.split(r"\W+", pref.lower()) if len(w) >= 3 and w not in ("corporation", "inc")]
+        best = max(mons, key=lambda m: sum(w in m["desc"].lower() for w in words))
+        if words and any(w in best["desc"].lower() for w in words):
+            return best["name"]
         log(f"Monitor '{pref}' tidak ditemukan, pakai monitor terbesar")
     return max(mons, key=lambda m: m["w"] * m["h"])["name"]
 
@@ -207,7 +148,7 @@ class Host:
         self.args = args
         self.loop = None
         self.clients = set()
-        self.sess = None
+        self.screen = None
         self.inp = None
         self.video = None
         self.audio = None
@@ -216,7 +157,8 @@ class Host:
         self.last_kf_req = 0
         self.stop_timer = None
         self.fail_count = {}
-        self.inhibit_proc = None
+        self.awake = plat.Awake()
+        self.retry_delay = 1
         self.tunnel_url = None
         self.cur_monitor = ""
         self.frames = 0
@@ -227,27 +169,17 @@ class Host:
 
     # ---------- capture ----------
     def open_portal(self):
-        if self.sess:
-            self.sess.close()
-            self.sess = None
+        """Buka (ulang) perekaman monitor yang dipilih di config."""
+        if self.screen:
+            self.screen.close()
+            self.screen = None
         name = resolve_monitor(self.cfg.get("monitor"))
-        self.cur_monitor = name
-        log(f"Meminta izin rekam layar ke portal (monitor {name or '?'})...")
-        # Tanda untuk remotedesk-picker: pilih monitor ini otomatis (tanpa klik), karena
-        # host sering dinyalakan ulang saat tidak ada orang di depan PC.
-        flag = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "remotedesk-pick"
-        flag.write_text(name)
-        try:
-            # token izin disimpan per monitor, supaya token lama tidak "memaksa" monitor yang salah
-            token = CONF_DIR / f"restore_token-{name or 'default'}"
-            self.sess = portal.ScreenCastSession(str(token)).start()
-        finally:
-            flag.unlink(missing_ok=True)
-        layout, cap = screen_geometry(self.sess, name)
-        log(f"Layar {self.sess.size[0]}x{self.sess.size[1]} (node {self.sess.node_id}), area {cap}, layout {layout}")
+        log(f"Membuka layar (monitor {name or '?'})...")
+        self.screen = plat.Screen(name, CONF_DIR)
+        self.cur_monitor = self.screen.name or name
         if self.inp:
             self.inp.close()
-        self.inp = LinuxInput(layout, cap)
+        self.inp = self.screen.make_input()
 
     def switch_monitor(self, name):
         mons = {m["name"]: m for m in list_monitors()}
@@ -269,14 +201,18 @@ class Host:
         if self.video:
             return
         p = PRESETS[self.preset]
-        nw, nh = self.sess.size
+        nw, nh = self.screen.size
         th = p["height"] if p["height"] and p["height"] < nh else nh
         tw = even(nw * th / nh)
         th = even(th)
         self.stream_size = (tw, th)
-        self.video = media.VideoPipeline(self.sess.fd, self.sess.node_id, tw, th, p["fps"], p["kbps"],
-                                         self._frame_from_thread, self._video_error_from_thread)
-        self.video.start()
+        self.video = self.screen.video(tw, th, p["fps"], p["kbps"],
+                                       self._frame_from_thread, self._video_error_from_thread)
+        try:
+            self.video.start()
+        except Exception:
+            self.video = None
+            raise
         log(f"Video mulai: {tw}x{th} @{p['fps']}fps {p['kbps']}kbps encoder={self.video.kind}")
         for c in self.clients:
             c.need_key = True
@@ -301,14 +237,22 @@ class Host:
     def on_video_error(self, msg):
         log("Error video:", msg)
         self.stop_video()
-        if not self.clients:
+        if self.clients:
+            # mis. layar terkunci / UAC (Windows) atau portal hilang: coba lagi bertahap
+            self.loop.call_later(self.retry_delay, self.retry_video)
+
+    def retry_video(self):
+        if self.video or not self.clients:
             return
         try:
             self.open_portal()
             self.start_video()
             self.send_hello_all()
+            self.retry_delay = 1
         except Exception as ex:
             log("Gagal memulai ulang capture:", ex)
+            self.retry_delay = min(self.retry_delay * 2, 8)
+            self.loop.call_later(self.retry_delay, self.retry_video)
 
     def on_frame(self, data, key):
         self.frames += 1
@@ -354,7 +298,7 @@ class Host:
     def update_audio(self):
         want = any(c.want_audio for c in self.clients)
         if want and not self.audio:
-            self.audio = media.AudioPipeline(self.cfg["audio_kbps"] * 1000,
+            self.audio = plat.AudioPipeline(self.cfg["audio_kbps"] * 1000,
                                              lambda d: self.loop.call_soon_threadsafe(self.on_audio, d),
                                              lambda m: log("Error audio:", m))
             self.audio.start()
@@ -364,17 +308,12 @@ class Host:
             self.audio = None
             log("Audio berhenti")
 
-    # ---------- keep PC awake while someone is connected ----------
     def set_awake(self, on):
-        if on and not self.inhibit_proc and shutil.which("systemd-inhibit"):
-            self.inhibit_proc = subprocess.Popen(
-                ["systemd-inhibit", "--what=idle:sleep", "--who=RemoteDesk",
-                 "--why=Sedang di-remote", "sleep", "infinity"])
-            if shutil.which("hyprctl"):
-                subprocess.run(["hyprctl", "dispatch", "dpms", "on"], capture_output=True)
-        elif not on and self.inhibit_proc:
-            self.inhibit_proc.terminate()
-            self.inhibit_proc = None
+        """Jaga PC tetap menyala (tidak sleep, layar tidak mati) selama ada klien."""
+        try:
+            self.awake.set(on)
+        except Exception as ex:
+            log("Cegah sleep gagal:", ex)
 
     # ---------- web ----------
     def hello(self):
@@ -383,7 +322,7 @@ class Host:
                            "encoder": self.video.kind if self.video else "-",
                            "monitor": self.cur_monitor,
                            "monitors": [{"name": m["name"], "label": m["label"]} for m in list_monitors()],
-                           "host": socket.gethostname()})
+                           "host": socket.gethostname(), "os": plat.NAME})
 
     def send_hello_all(self):
         for c in self.clients:
@@ -450,14 +389,18 @@ class Host:
         if self.stop_timer:
             self.stop_timer.cancel()
             self.stop_timer = None
+        self.clients.add(c)
         try:
             if not self.video:
                 self.start_video()
         except Exception as ex:
-            log("Gagal start video, buka ulang portal:", ex)
-            self.open_portal()
-            self.start_video()
-        self.clients.add(c)
+            log("Gagal start video, buka ulang layar:", ex)
+            try:
+                self.open_portal()
+                self.start_video()
+            except Exception as ex2:
+                log("Masih gagal, dicoba lagi nanti:", ex2)
+                self.loop.call_later(2, self.retry_video)
         self.set_awake(True)
         self.update_audio()
         log(f"Klien terhubung: {ip} (total {len(self.clients)})")
@@ -487,6 +430,8 @@ class Host:
     def handle_msg(self, c, m):
         t = m.get("t")
         inp = self.inp
+        if inp is None and t in ("m", "b", "w", "k", "rel"):
+            return
         if t == "m":
             inp.move(float(m["x"]), float(m["y"]))
         elif t == "b":
@@ -530,48 +475,23 @@ class Host:
         if not text or text == self.clip_last:
             return
         self.clip_last = text
-        try:
-            p = subprocess.Popen(["wl-copy", "--type", "text/plain;charset=utf-8"], stdin=subprocess.PIPE,
-                                 env=wl_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            p.stdin.write(text.encode()); p.stdin.close()
+        if plat.set_clipboard(text):
             log(f"Clipboard dari klien ({len(text)} karakter)")
-        except Exception as ex:
-            log("wl-copy gagal:", ex)
 
     async def clipboard_watch(self):
         """Kirim isi clipboard PC rumah ke klien setiap kali berubah."""
-        if not shutil.which("wl-paste"):
-            log("wl-paste tidak ada: sinkron clipboard rumah -> kantor mati")
-            return
-        while True:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "wl-paste", "--type", "text", "--watch", "echo", "x",
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=wl_env())
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        break
-                    if not self.clients:
-                        continue
-                    get = await asyncio.create_subprocess_exec(
-                        "wl-paste", "--no-newline", "--type", "text",
-                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=wl_env())
-                    try:
-                        out, _ = await asyncio.wait_for(get.communicate(), 3)
-                    except asyncio.TimeoutError:
-                        get.kill(); continue
-                    text = out[:1 << 20].decode("utf-8", "replace")
-                    if text and text != self.clip_last:
-                        self.clip_last = text
-                        msg = json.dumps({"t": "clip", "v": text})
-                        for c in list(self.clients):
-                            await self._safe_send_str(c, msg)
-            except asyncio.CancelledError:
-                raise
-            except Exception as ex:
-                log("Pantau clipboard error:", ex)
-            await asyncio.sleep(3)
+        async def changed(text):
+            if text and text != self.clip_last and self.clients:
+                self.clip_last = text
+                msg = json.dumps({"t": "clip", "v": text})
+                for c in list(self.clients):
+                    await self._safe_send_str(c, msg)
+        try:
+            await plat.clipboard_watch(changed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            log("Pantau clipboard mati:", ex)
 
     # ---------------- file ----------------
     def check_token(self, request):
@@ -643,28 +563,34 @@ class Host:
             "Cache-Control": "no-store"})
 
     async def index(self, request):
-        return web.FileResponse(HERE / "web" / "index.html",
+        return web.FileResponse(WEB_DIR / "index.html",
                                 headers={"Cache-Control": "no-cache"})
 
     # ---------- Cloudflare tunnel ----------
     async def run_tunnel(self):
-        exe = shutil.which("cloudflared")
+        exe = plat.cloudflared_exe()
         if not exe:
             log("cloudflared tidak ada, akses internet dimatikan (hanya LAN)")
             return
         backoff = 2
         name = self.cfg.get("tunnel_name")
+        token = self.cfg.get("tunnel_token")
         hostname = self.cfg.get("tunnel_hostname")
-        named = bool(name and hostname)
+        named = bool((name or token) and hostname)
+        extra = {"creationflags": 0x08000000} if IS_WIN else {}
         while True:
-            if named:
+            if named and token:
+                # token dari `cloudflared tunnel token <nama>`: tidak perlu file kredensial
+                args = ["tunnel", "--no-autoupdate", "run", "--url",
+                        f"http://127.0.0.1:{self.cfg['port']}", "--token", token]
+            elif named:
                 # alamat tetap: https://<hostname>
                 args = ["tunnel", "--no-autoupdate", "run", "--url",
                         f"http://127.0.0.1:{self.cfg['port']}", name]
             else:
                 args = ["tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.cfg['port']}"]
             proc = await asyncio.create_subprocess_exec(
-                exe, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                exe, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, **extra)
             started = time.monotonic()
             announced = False
             async for raw in proc.stderr:
@@ -723,10 +649,11 @@ class Host:
         app.router.add_get("/api/ls", self.api_ls)
         app.router.add_get("/api/dl", self.api_dl)
         app.router.add_get("/ws", self.ws_handler)
-        app.router.add_static("/static", HERE / "web", append_version=False)
+        app.router.add_static("/static", WEB_DIR, append_version=False)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        site = web.TCPSite(runner, self.args.bind, self.cfg["port"], shutdown_timeout=2, reuse_address=True)
+        site = web.TCPSite(runner, self.args.bind, self.cfg["port"], shutdown_timeout=2,
+                           reuse_address=None if IS_WIN else True)
         await site.start()
         lan = lan_ip()
         log("=" * 60)
@@ -740,7 +667,12 @@ class Host:
             tasks.append(asyncio.ensure_future(self.run_tunnel()))
         stop = asyncio.Event()
         for s in (signal.SIGINT, signal.SIGTERM):
-            self.loop.add_signal_handler(s, stop.set)
+            try:
+                self.loop.add_signal_handler(s, stop.set)
+            except (NotImplementedError, RuntimeError):
+                signal.signal(s, lambda *_: self.loop.call_soon_threadsafe(stop.set))
+        if IS_WIN:
+            plat.watch_stop_event(lambda: self.loop.call_soon_threadsafe(stop.set))
         await stop.wait()
         log("Mematikan...")
         for t in tasks:
@@ -756,8 +688,8 @@ class Host:
         self.set_awake(False)
         if self.inp:
             self.inp.close()
-        if self.sess:
-            self.sess.close()
+        if self.screen:
+            self.screen.close()
         await runner.cleanup()
 
 
@@ -772,16 +704,94 @@ def lan_ip():
         return "127.0.0.1"
 
 
+def save_config(cfg):
+    CONF_FILE.write_text(json.dumps(cfg, indent=2))
+
+
+def parse_value(v):
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    return int(v) if re.fullmatch(r"-?\d+", v) else v
+
+
+def setup_logging(console):
+    """Exe Windows tanpa jendela konsol: tulis log ke file di folder config."""
+    if console and sys.stdout is not None:
+        return
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    logf = CONF_DIR / "host.log"
+    if logf.exists() and logf.stat().st_size > 2 << 20:
+        logf.replace(CONF_DIR / "host.old.log")
+    f = open(logf, "a", buffering=1, encoding="utf-8", errors="replace")
+    sys.stdout = sys.stderr = f
+
+
+def win_welcome(cfg, first_run, quiet):
+    """Kotak pesan di Windows (exe tanpa konsol tidak punya tempat lain untuk bicara)."""
+    if quiet:
+        return
+    import threading
+    addr = f"https://{cfg['tunnel_hostname']}" if cfg.get("tunnel_hostname") else f"topik ntfy: {cfg['ntfy_topic']}"
+
+    def run():
+        text = (f"RemoteDesk Host aktif di PC ini.\n\nPassword : {cfg['password']}\nAlamat   : {addr}\n"
+                f"LAN      : http://{lan_ip()}:{cfg['port']}\n\nUntuk mematikan: buka RemoteDesk-Host.exe lagi.\n"
+                f"Config & log: {CONF_DIR}")
+        if first_run or not plat.autostart_enabled():
+            r = plat.message_box(text + "\n\nJalankan otomatis setiap kali login ke Windows?", flags=0x24)
+            plat.set_autostart(r == 6)
+        else:
+            plat.message_box(text)
+    threading.Thread(target=run, daemon=True).start()
+
+
 def main():
     ap = argparse.ArgumentParser(description="RemoteDesk host")
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--no-tunnel", action="store_true", help="hanya LAN, tanpa Cloudflare Tunnel")
     ap.add_argument("--show-config", action="store_true", help="tampilkan password & topik lalu keluar")
+    ap.add_argument("--set", action="append", default=[], metavar="KUNCI=NILAI",
+                    help="ubah config lalu keluar, mis. --set tunnel_token=eyJ... --set tunnel_hostname=remote.x.id")
+    ap.add_argument("--console", action="store_true", help="(Windows) log ke konsol, bukan ke file")
+    ap.add_argument("--quiet", action="store_true", help="(Windows) tanpa kotak pesan, untuk autostart")
+    ap.add_argument("--autostart", choices=["on", "off"], help="(Windows) jalan otomatis saat login")
+    ap.add_argument("--stop", action="store_true", help="(Windows) matikan host yang sedang jalan")
+    ap.add_argument("--list-monitors", action="store_true", help="tampilkan daftar monitor lalu keluar")
+    if IS_WIN:
+        plat.attach_parent_console()
     args = ap.parse_args()
+    first_run = not CONF_FILE.exists()
     cfg = load_config()
+    if args.set:
+        for kv in args.set:
+            k, _, v = kv.partition("=")
+            cfg[k.strip()] = parse_value(v.strip())
+        save_config(cfg)
+        print(f"Config disimpan: {CONF_FILE}")
+        return
     if args.show_config:
         print(json.dumps(cfg, indent=2))
         return
+    if args.list_monitors:
+        print(json.dumps(list_monitors(), indent=2))
+        return
+    if IS_WIN:
+        if args.autostart:
+            plat.set_autostart(args.autostart == "on")
+            print("Autostart", args.autostart)
+            return
+        if args.stop:
+            plat.signal_stop_other()
+            return
+        if not plat.single_instance():
+            if args.quiet or args.console:
+                return
+            if plat.message_box("RemoteDesk Host sudah berjalan di PC ini.\n\nMatikan sekarang?",
+                                flags=0x24) == 6:
+                plat.signal_stop_other()
+            return
+        setup_logging(args.console)
+        win_welcome(cfg, first_run, args.quiet or args.console)
     asyncio.run(Host(cfg, args).main())
 
 
