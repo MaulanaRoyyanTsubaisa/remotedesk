@@ -46,15 +46,24 @@ PRESETS = {
 }
 
 T_VIDEO, T_AUDIO = 1, 2
-UPLOAD_DIR = Path.home() / "Downloads" / "RemoteDesk"
+
+
+def home():
+    return Path(plat.home_dir()) if hasattr(plat, "home_dir") else Path.home()
+
+
+def upload_dir():
+    return home() / "Downloads" / "RemoteDesk"
+
+
 CHUNK_MAX = 16 << 20
 
 
 def safe_path(rel):
     """Path di dalam folder home saja."""
-    home = Path.home().resolve()
-    p = (home / (rel or "").lstrip("/")).resolve()
-    if p != home and home not in p.parents:
+    h = home().resolve()
+    p = (h / (rel or "").lstrip("/")).resolve()
+    if p != h and h not in p.parents:
         raise web.HTTPForbidden(text="di luar folder home")
     return p
 
@@ -241,6 +250,21 @@ class Host:
             # mis. layar terkunci / UAC (Windows) atau portal hilang: coba lagi bertahap
             self.loop.call_later(self.retry_delay, self.retry_video)
 
+    def on_desktop_change(self, name):
+        """Windows (mode service): pindah antara desktop biasa dan Winlogon (layar kunci, UAC, Ctrl+Alt+Del)."""
+        log("Desktop aktif ->", name)
+        if self.inp:
+            self.inp.release_all()
+        if not self.video and not self.clients:
+            return
+        self.stop_video()
+        try:
+            self.start_video()
+            self.send_hello_all()
+        except Exception as ex:
+            log("Capture di desktop baru gagal, dicoba lagi:", ex)
+            self.loop.call_later(1, self.retry_video)
+
     def retry_video(self):
         if self.video or not self.clients:
             return
@@ -322,7 +346,9 @@ class Host:
                            "encoder": self.video.kind if self.video else "-",
                            "monitor": self.cur_monitor,
                            "monitors": [{"name": m["name"], "label": m["label"]} for m in list_monitors()],
-                           "host": socket.gethostname(), "os": plat.NAME})
+                           "host": socket.gethostname(), "os": plat.NAME,
+                           "caps": plat.caps() if hasattr(plat, "caps") else [],
+                           "desk": plat.current_desktop() if hasattr(plat, "current_desktop") else "Default"})
 
     def send_hello_all(self):
         for c in self.clients:
@@ -444,6 +470,14 @@ class Host:
             inp.key(str(m["c"]), bool(m["d"]))
         elif t == "rel":
             inp.release_all()
+        elif t == "sas" and hasattr(plat, "send_sas"):
+            log(f"Ctrl+Alt+Del dari {c.ip}")
+            plat.send_sas()
+        elif t == "lock" and hasattr(plat, "lock_screen"):
+            log(f"Kunci layar dari {c.ip}")
+            if inp:
+                inp.release_all()
+            plat.lock_screen()
         elif t == "dbg":
             log(f"dbg {c.ip}: need_key={c.need_key} vpend={c.vpending} q={c.queue.qsize()} audio={c.want_audio} video={bool(self.video)}")
         elif t == "ping":
@@ -508,10 +542,11 @@ class Host:
         off, total = int(q.get("off", 0)), int(q.get("total", 0))
         if not uid:
             raise web.HTTPBadRequest(text="id kosong")
-        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        up = upload_dir()
+        up.mkdir(parents=True, exist_ok=True)
         part = self.uploads.get(uid)
         if off == 0 or part is None:
-            part = UPLOAD_DIR / f".{uid}.part"
+            part = up / f".{uid}.part"
             part.write_bytes(b"")
             self.uploads[uid] = part
         if part.stat().st_size != off:
@@ -525,11 +560,11 @@ class Host:
                 f.write(chunk)
         size = off + got
         if size >= total:
-            final = unique_name(UPLOAD_DIR, q.get("name", "file"))
+            final = unique_name(up, q.get("name", "file"))
             part.rename(final)
             self.uploads.pop(uid, None)
             log(f"File diterima: {final} ({size} byte)")
-            return web.json_response({"done": True, "path": str(final.relative_to(Path.home()))})
+            return web.json_response({"done": True, "path": str(final.relative_to(home()))})
         return web.json_response({"done": False, "size": size})
 
     async def api_ls(self, request):
@@ -548,8 +583,8 @@ class Host:
                 continue
             items.append({"n": e.name, "d": e.is_dir(), "s": st.st_size, "m": int(st.st_mtime)})
         items.sort(key=lambda i: (not i["d"], i["n"].lower()))
-        home = Path.home().resolve()
-        rel = "" if p == home else str(p.relative_to(home))
+        hm = home().resolve()
+        rel = "" if p == hm else str(p.relative_to(hm))
         return web.json_response({"path": rel, "items": items[:5000]})
 
     async def api_dl(self, request):
@@ -592,23 +627,31 @@ class Host:
             proc = await asyncio.create_subprocess_exec(
                 exe, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, **extra)
             started = time.monotonic()
-            announced = False
-            async for raw in proc.stderr:
-                line = raw.decode(errors="replace")
-                if named:
-                    if not announced and "Registered tunnel connection" in line:
-                        announced = True
-                        self.set_tunnel_url(f"https://{hostname}")
-                    elif "ERR" in line:
-                        log("cloudflared:", line.strip()[-200:])
-                    continue
-                mt = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-                if mt:
-                    self.set_tunnel_url(mt.group(0))
+            try:
+                await self._tunnel_lines(proc, named, hostname)
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    proc.kill()
+                raise
             await proc.wait()
             log("cloudflared berhenti, mulai ulang...")
             backoff = 2 if time.monotonic() - started > 60 else min(backoff * 2, 60)
             await asyncio.sleep(backoff)
+
+    async def _tunnel_lines(self, proc, named, hostname):
+        announced = False
+        async for raw in proc.stderr:
+            line = raw.decode(errors="replace")
+            if named:
+                if not announced and "Registered tunnel connection" in line:
+                    announced = True
+                    self.set_tunnel_url(f"https://{hostname}")
+                elif "ERR" in line:
+                    log("cloudflared:", line.strip()[-200:])
+                continue
+            mt = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+            if mt:
+                self.set_tunnel_url(mt.group(0))
 
     def set_tunnel_url(self, url):
         if url == self.tunnel_url:
@@ -673,6 +716,7 @@ class Host:
                 signal.signal(s, lambda *_: self.loop.call_soon_threadsafe(stop.set))
         if IS_WIN:
             plat.watch_stop_event(lambda: self.loop.call_soon_threadsafe(stop.set))
+            plat.watch_desktop(lambda n: self.loop.call_soon_threadsafe(self.on_desktop_change, n))
         await stop.wait()
         log("Mematikan...")
         for t in tasks:
@@ -714,16 +758,25 @@ def parse_value(v):
     return int(v) if re.fullmatch(r"-?\d+", v) else v
 
 
-def setup_logging(console):
+def setup_logging(console, name="host.log"):
     """Exe Windows tanpa jendela konsol: tulis log ke file di folder config."""
     if console and sys.stdout is not None:
         return
     CONF_DIR.mkdir(parents=True, exist_ok=True)
-    logf = CONF_DIR / "host.log"
+    logf = CONF_DIR / name
     if logf.exists() and logf.stat().st_size > 2 << 20:
-        logf.replace(CONF_DIR / "host.old.log")
+        logf.replace(logf.with_suffix(".old.log"))
     f = open(logf, "a", buffering=1, encoding="utf-8", errors="replace")
     sys.stdout = sys.stderr = f
+
+
+def address(cfg):
+    return f"https://{cfg['tunnel_hostname']}" if cfg.get("tunnel_hostname") else f"topik ntfy: {cfg['ntfy_topic']}"
+
+
+def info_text(cfg):
+    return (f"Password : {cfg['password']}\nAlamat   : {address(cfg)}\n"
+            f"LAN      : http://{lan_ip()}:{cfg['port']}\n\nConfig & log: {CONF_DIR}")
 
 
 def win_welcome(cfg, first_run, quiet):
@@ -731,18 +784,121 @@ def win_welcome(cfg, first_run, quiet):
     if quiet:
         return
     import threading
-    addr = f"https://{cfg['tunnel_hostname']}" if cfg.get("tunnel_hostname") else f"topik ntfy: {cfg['ntfy_topic']}"
 
     def run():
-        text = (f"RemoteDesk Host aktif di PC ini.\n\nPassword : {cfg['password']}\nAlamat   : {addr}\n"
-                f"LAN      : http://{lan_ip()}:{cfg['port']}\n\nUntuk mematikan: buka RemoteDesk-Host.exe lagi.\n"
-                f"Config & log: {CONF_DIR}")
+        text = ("RemoteDesk Host aktif di PC ini (mode biasa).\n\n" + info_text(cfg) +
+                "\n\nUntuk mematikan: buka RemoteDesk-Host.exe lagi.")
         if first_run or not plat.autostart_enabled():
             r = plat.message_box(text + "\n\nJalankan otomatis setiap kali login ke Windows?", flags=0x24)
             plat.set_autostart(r == 6)
         else:
             plat.message_box(text)
     threading.Thread(target=run, daemon=True).start()
+
+
+FULL_MODE_TEXT = (
+    "Pasang MODE PENUH? (disarankan)\n\n"
+    "Seperti RustDesk / Parsec, RemoteDesk jalan sebagai service Windows:\n"
+    "  • tetap bisa di-remote saat layar terkunci (Win+L) dan buka kuncinya dari jauh\n"
+    "  • jalan sejak PC menyala, jadi kalau PC restart kamu tetap bisa login dari jauh\n"
+    "  • jendela UAC & aplikasi \"Run as administrator\" bisa diklik\n"
+    "  • tombol Ctrl+Alt+Del dan Kunci layar di klien\n"
+    "  • Windows Update tidak restart sendiri saat kamu login, PC tidak sleep\n\n"
+    "Windows akan minta izin admin SEKALI.\n\n"
+    "Yes = pasang mode penuh      No = jalan biasa saja")
+
+
+class TunnelRunner:
+    """cloudflared di dalam service (thread + event loop sendiri)."""
+
+    def __init__(self):
+        self.loop = self.task = self.thread = None
+
+    def start(self):
+        import threading
+
+        def run():
+            self.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self.loop)
+            cfg = load_config()
+            if not cfg.get("tunnel"):
+                log("Tunnel dimatikan di config (hanya LAN)")
+                return
+            h = Host(cfg, argparse.Namespace(bind="127.0.0.1", no_tunnel=False))
+            h.loop = self.loop
+            self.task = self.loop.create_task(h.run_tunnel())
+            try:
+                self.loop.run_until_complete(self.task)
+            except BaseException:
+                pass
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.loop and self.task and not self.loop.is_closed():
+            try:
+                self.loop.call_soon_threadsafe(self.task.cancel)
+            except RuntimeError:
+                pass
+        if self.thread:
+            self.thread.join(5)
+
+
+def win_user():
+    dom, user = os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", "")
+    return f"{dom}\\{user}" if dom and user else user
+
+
+def win_install(args):
+    """--install-service / --uninstall-service (proses admin)."""
+    import win_service
+    conf = args.from_conf or str(plat.user_config_dir() / "config.json")
+    if not win_service.is_admin():
+        extra = ["--from-conf", conf, "--for-user", args.for_user or win_user()] + (["--quiet"] if args.quiet else [])
+        code = win_service.run_elevated(["--install-service" if args.install_service else "--uninstall-service"]
+                                        + extra)
+        if code is None and not args.quiet:
+            plat.message_box("Izin admin ditolak, tidak ada yang diubah.", flags=0x30)
+        return 1 if code is None else code
+    try:
+        if args.uninstall_service:
+            win_service.uninstall(conf)
+            msg = ("Mode penuh dicopot. Pengaturan Windows dikembalikan.\n\n"
+                   "RemoteDesk-Host.exe masih bisa dipakai dalam mode biasa (klik dua kali).")
+            print(msg)
+            if not args.quiet:
+                plat.message_box(msg)
+            return 0
+        port = 8765
+        try:
+            port = int(json.loads(Path(conf).read_text()).get("port", 8765))
+        except Exception:
+            pass
+        steps = win_service.install(conf, args.for_user or win_user(), port)
+        cfg = {}
+        for _ in range(20):  # service membuat config kalau belum ada
+            f = win_service.DATA_DIR / "config.json"
+            if f.exists():
+                try:
+                    cfg = json.loads(f.read_text())
+                    break
+                except ValueError:
+                    pass
+            time.sleep(0.5)
+        msg = "Mode penuh terpasang ✔\n\n" + "\n".join("• " + x for x in steps)
+        if cfg:
+            msg += ("\n\nPassword : " + cfg.get("password", "?") + "\nAlamat   : " + address(cfg) +
+                    f"\n\nConfig & log: {win_service.DATA_DIR}\nBuka RemoteDesk-Host.exe kapan saja untuk melihat"
+                    " password ini lagi.")
+        print(msg)
+        if not args.quiet:
+            plat.message_box(msg)
+        return 0
+    except Exception as ex:
+        print("GAGAL:", ex)
+        if not args.quiet:
+            plat.message_box(f"Gagal memasang mode penuh:\n{ex}", flags=0x10)
+        return 1
 
 
 def main():
@@ -757,17 +913,49 @@ def main():
     ap.add_argument("--autostart", choices=["on", "off"], help="(Windows) jalan otomatis saat login")
     ap.add_argument("--stop", action="store_true", help="(Windows) matikan host yang sedang jalan")
     ap.add_argument("--list-monitors", action="store_true", help="tampilkan daftar monitor lalu keluar")
+    ap.add_argument("--install-service", action="store_true",
+                    help="(Windows) pasang mode penuh: layar kunci, UAC, admin, jalan sejak boot")
+    ap.add_argument("--uninstall-service", action="store_true", help="(Windows) copot mode penuh")
+    ap.add_argument("--service", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--from-conf", help=argparse.SUPPRESS)
+    ap.add_argument("--for-user", help=argparse.SUPPRESS)
     if IS_WIN:
         plat.attach_parent_console()
     args = ap.parse_args()
+
+    if IS_WIN and args.service:
+        setup_logging(False, "service.log")
+        import win_service
+        win_service.run_service(TunnelRunner)
+        return
+    if IS_WIN and args.worker:
+        plat.SERVICE_MODE = True
+        setup_logging(False)
+        args.no_tunnel = True  # tunnel dipegang service, tetap hidup walau worker diganti
+        log("Worker mode penuh: pengguna", os.environ.get("REMOTEDESK_USER") or "(belum login)",
+            "home", plat.home_dir())
+        asyncio.run(Host(load_config(), args).main())
+        return
+    if IS_WIN and (args.install_service or args.uninstall_service):
+        sys.exit(win_install(args))
+
     first_run = not CONF_FILE.exists()
-    cfg = load_config()
+    try:
+        cfg = load_config()
+    except PermissionError:
+        if IS_WIN and not args.quiet:
+            plat.message_box(f"Tidak bisa membaca {CONF_FILE}.\nJalankan sebagai administrator.", flags=0x10)
+        raise
     if args.set:
         for kv in args.set:
             k, _, v = kv.partition("=")
             cfg[k.strip()] = parse_value(v.strip())
         save_config(cfg)
         print(f"Config disimpan: {CONF_FILE}")
+        if IS_WIN and plat.service_installed():
+            import win_service
+            win_service.signal_event(plat.EV_RELOAD)  # service memakai config baru
         return
     if args.show_config:
         print(json.dumps(cfg, indent=2))
@@ -780,6 +968,17 @@ def main():
             plat.set_autostart(args.autostart == "on")
             print("Autostart", args.autostart)
             return
+        if plat.service_installed():
+            # mode penuh sudah jalan sebagai service: klik dua kali = lihat password & alamat
+            import win_service
+            st = win_service.service_state()
+            state = {4: "AKTIF", 1: "MATI", 2: "sedang mulai", 3: "sedang berhenti"}.get(st, "?")
+            msg = (f"RemoteDesk Host mode penuh: {state}\n\n" + info_text(cfg) +
+                   "\n\nCopot mode penuh: RemoteDesk-Host.exe --uninstall-service")
+            print(msg)
+            if not args.quiet and not args.stop:
+                plat.message_box(msg, flags=0x40 if st == 4 else 0x30)
+            return
         if args.stop:
             plat.signal_stop_other()
             return
@@ -790,6 +989,14 @@ def main():
                                 flags=0x24) == 6:
                 plat.signal_stop_other()
             return
+        if not (args.quiet or args.console) and (first_run or not plat.autostart_enabled()):
+            if plat.message_box(FULL_MODE_TEXT, flags=0x24) == 6:
+                plat.release_instance()
+                args.install_service = True
+                code = win_install(args)
+                if code == 0:
+                    return
+                plat.single_instance()
         setup_logging(args.console)
         win_welcome(cfg, first_run, args.quiet or args.console)
     asyncio.run(Host(cfg, args).main())

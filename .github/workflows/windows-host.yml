@@ -50,7 +50,7 @@ jobs:
           pyinstaller --noconfirm --onefile --noconsole --name RemoteDesk-Host `
             --icon client-windows/src/icon.ico `
             --paths host --add-data "host/web;web" `
-            --hidden-import plat_windows --hidden-import pyaudiowpatch `
+            --hidden-import plat_windows --hidden-import win_service --hidden-import pyaudiowpatch `
             --exclude-module plat_linux --exclude-module media --exclude-module portal `
             --exclude-module input_linux --exclude-module gi --exclude-module evdev `
             --exclude-module tkinter --exclude-module numpy `
@@ -97,8 +97,29 @@ jobs:
           "::notice title=clipboard+cursor::clipboard='$clip' cursor=$($pos.X),$($pos.Y) (harap ~767,383)"
           exit $rc
 
+      - name: Service mode test (lock screen)
+        id: service
+        continue-on-error: true
+        run: |
+          $exe = "RemoteDesk-Host/RemoteDesk-Host.exe"
+          $p = Start-Process $exe -ArgumentList "--install-service","--quiet" -Wait -PassThru
+          "::notice title=install::exit=$($p.ExitCode) $((sc.exe query RemoteDeskHost) -join ' ')"
+          $cfg = Get-Content "$env:ProgramData/RemoteDesk/config.json" -Raw | ConvertFrom-Json
+          for ($i = 0; $i -lt 40; $i++) {
+            if (Test-NetConnection 127.0.0.1 -Port 8765 -InformationLevel Quiet -WarningAction SilentlyContinue) { break }
+            Start-Sleep 1
+          }
+          python tests/smoke_client.py http://127.0.0.1:8765 $cfg.password --seconds 14 --lock-after 4 --sas > svc.json
+          $rc = $LASTEXITCODE
+          "::notice title=service-smoke::rc=$rc $((Get-Content svc.json -Raw) -replace "`r?`n", ' ')"
+          "::notice title=service.log::$((Get-Content "$env:ProgramData/RemoteDesk/service.log" -Tail 25) -join ' || ')"
+          "::notice title=worker-log::$((Get-Content "$env:ProgramData/RemoteDesk/host.log" -Tail 40) -join ' || ')"
+          $u = Start-Process $exe -ArgumentList "--uninstall-service","--quiet" -Wait -PassThru
+          "::notice title=uninstall::exit=$($u.ExitCode) $((sc.exe query RemoteDeskHost) -join ' ')"
+          exit $rc
+
       - name: Fail if smoke failed
-        if: steps.smoke.outcome != 'success'
+        if: steps.smoke.outcome != 'success' || steps.service.outcome != 'success'
         run: exit 1
 
       - uses: actions/upload-artifact@v4

@@ -151,6 +151,8 @@
   <button class="d" data-k="MetaLeft" data-tip="Tombol Windows (Super) di PC rumah|atau tekan tombol ⊞ di keyboard">⊞ Win</button>
   <button class="d" data-k="AltLeft+Tab" data-tip="Ganti jendela di PC rumah|Alt+Tab">Alt+Tab</button>
   <button class="d" data-k="AltLeft+F4" data-tip="Tutup jendela di PC rumah|Alt+F4">Alt+F4</button>
+  <button class="d" id="dCad" style="display:none" data-tip="Ctrl+Alt+Del di PC rumah|Ctrl+Alt+Shift+End · untuk layar kunci, Task Manager, ganti user">Ctrl+Alt+Del</button>
+  <button class="d" id="dLock" style="display:none" data-tip="Kunci PC rumah|Ctrl+Alt+Shift+L · buka lagi dengan mengetik PIN/password di layar kunci">🔒</button>
   <button class="d" id="dPaste" data-tip="Ketik isi clipboard sebagai ketikan (untuk aplikasi yang menolak paste)|Ctrl+Alt+Shift+V · paste biasa: Ctrl+V, clipboard sudah otomatis sinkron">📋</button>
   <span class="sep d"></span>
   <button class="d" id="dCap"></button>
@@ -225,6 +227,9 @@
     <div class="hint" id="capHint"></div>
     <button class="wide" id="bKbd">⌨️ Buka keyboard HP</button>
     <div class="grid" style="margin-top:8px">
+      <button id="bCad" style="display:none">Ctrl+Alt+Del</button><button id="bLock" style="display:none">🔒 Kunci PC</button>
+    </div>
+    <div class="grid" style="margin-top:8px">
       <button data-k="Escape">Esc</button><button data-k="Tab">Tab</button><button data-k="MetaLeft">Super</button>
       <button data-k="AltLeft+Tab">Alt+Tab</button><button data-k="ControlLeft+KeyC">Ctrl+C</button><button data-k="ControlLeft+KeyV">Ctrl+V</button>
       <button data-k="ControlLeft+KeyZ">Ctrl+Z</button><button data-k="Enter">Enter</button><button data-k="Backspace">⌫</button>
@@ -238,7 +243,8 @@
     <button class="wide" id="bOut" style="color:#ff8a8a">Putuskan</button>
     <div class="hint" id="scHint">Pintasan (tidak dikirim ke PC rumah), semua pakai <b>Ctrl+Alt+Shift</b> +<br>
       <b>S</b> pengaturan · <b>F</b> layar penuh/jendela · <b>K</b> tombol sistem rumah/kantor ·
-      <b>B</b> tampil/sembunyi toolbar · <b>M</b> suara · <b>V</b> ketik clipboard · <b>O</b> ambil file · <b>Q</b> putuskan</div>
+      <b>B</b> tampil/sembunyi toolbar · <b>M</b> suara · <b>V</b> ketik clipboard · <b>O</b> ambil file · <b>Q</b> putuskan ·
+      <b>End</b> Ctrl+Alt+Del · <b>L</b> kunci PC rumah</div>
   </div>
 </aside>
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
@@ -314,6 +320,12 @@ function onText(m, pw) {
     for (const mon of m.monitors || []) { const o = document.createElement("option");
       o.value = mon.name; o.textContent = mon.label; ms.appendChild(o); }
     ms.value = m.monitor; $("rowMon").style.display = (m.monitors || []).length > 1 ? "" : "none";
+    hostCaps = m.caps || [];
+    for (const id of ["dCad", "bCad"]) $(id).style.display = hostCaps.includes("sas") ? "" : "none";
+    for (const id of ["dLock", "bLock"]) $(id).style.display = hostCaps.includes("lock") ? "" : "none";
+    if (m.desk && m.desk !== "Default" && m.desk !== lastDesk)
+      toast("🔒 Layar aman Windows (layar kunci / UAC / Ctrl+Alt+Del) · ketik PIN atau klik seperti biasa", 4000);
+    lastDesk = m.desk || "Default";
     applyCapture();
     resetDecoder();
   } else if (m.t === "clip") {
@@ -646,7 +658,18 @@ const LOCAL_KEYS = {
   KeyS: () => togglePanel(), KeyF: () => toggleFull(), KeyK: () => setCapture(!capture, true),
   KeyB: () => setToolsOn(!toolsOn, true), KeyM: () => { setAudio(!audioOn); toast(audioOn ? "🔊 Suara nyala" : "🔇 Suara mati", 1500); },
   KeyV: () => pasteClipboard(), KeyQ: () => $("bOut").click(), KeyO: () => openFiles(),
+  End: () => sendSas(), KeyL: () => lockHost(),
 };
+let hostCaps = [], lastDesk = "Default";
+function sendSas() {
+  if (!hostCaps.includes("sas")) { toast("Ctrl+Alt+Del butuh mode penuh di PC rumah", 3000); return; }
+  releaseHeld(); send({ t: "sas" }); toast("Ctrl+Alt+Del dikirim", 1500);
+}
+function lockHost() {
+  if (!hostCaps.includes("lock")) return;
+  releaseHeld(); send({ t: "lock" }); toast("🔒 PC rumah dikunci", 2000);
+}
+function releaseHeld() { for (const c of held) send({ t: "k", c, d: 0 }); held.clear(); send({ t: "rel" }); }
 // ---------------- clipboard dua arah ----------------
 let sessTok = "", clipSync = store.get("clip", "1") === "1", lastClip = null, pendingClip = null, vHold = null;
 async function pushLocalClip() {
@@ -927,6 +950,8 @@ $("tTools").onchange = (e) => setToolsOn(e.target.checked);
 $("tools").addEventListener("mousedown", (e) => e.preventDefault());
 $("dFull").onclick = toggleFull;
 $("dPaste").onclick = pasteClipboard;
+$("dCad").onclick = $("bCad").onclick = () => sendSas();
+$("dLock").onclick = $("bLock").onclick = () => { if (confirm("Kunci PC rumah?")) lockHost(); };
 $("dAudio").onclick = () => setAudio(!audioOn);
 $("dAudio").textContent = audioOn ? "🔊" : "🔇";
 $("dOut").onclick = () => $("bOut").click();
