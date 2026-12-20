@@ -662,6 +662,14 @@ class Screen:
 # =====================================================================
 # Audio: WASAPI loopback (PyAudioWPatch) -> ffmpeg libopus -> Ogg -> paket Opus
 # =====================================================================
+def _wav_header(rate, ch):
+    """Header WAV untuk aliran tanpa akhir (ukuran 0xFFFFFFFF)."""
+    import struct
+    ba = ch * 2
+    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, ch, rate, rate * ba, ba, 16) + b"data" + struct.pack("<I", 0xFFFFFFFF))
+
+
 class AudioPipeline:
     def __init__(self, bitrate, on_packet, on_error):
         self.bitrate, self.on_packet, self.on_error = bitrate, on_packet, on_error
@@ -683,7 +691,11 @@ class AudioPipeline:
                     raise RuntimeError("perangkat loopback tidak ditemukan")
             ch = max(1, int(spk["maxInputChannels"]))
             rate = int(spk["defaultSampleRate"])
-            cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", str(rate), "-ac", str(ch), "-i", "pipe:0",
+            cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+                   # WAV (bukan s16le mentah): demuxer-nya bisa dipaksa memotong per 10 ms (-max_size).
+                   # s16le memotong per 40 ms dan probing menambah ~1 detik antrean.
+                   "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
+                   "-f", "wav", "-max_size", str(max(1024, rate * ch * 2 // 100)), "-i", "pipe:0",
                    "-af", "aresample=48000", "-ac", "2", "-c:a", "libopus", "-b:a", str(self.bitrate),
                    "-application", "lowdelay", "-frame_duration", "10", "-vbr", "off",
                    "-flush_packets", "1", "-page_duration", "10000", "-f", "ogg", "pipe:1"]
@@ -691,6 +703,7 @@ class AudioPipeline:
                                          stderr=subprocess.DEVNULL, bufsize=0, creationflags=CREATE_NO_WINDOW)
             threading.Thread(target=self._read_ogg, daemon=True).start()
             stdin = self.proc.stdin
+            stdin.write(_wav_header(rate, ch))
 
             def cb(data, frames, tinfo, status):
                 try:

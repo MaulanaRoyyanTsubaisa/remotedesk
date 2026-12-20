@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="../../releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/MaulanaRoyyanTsubaisa/remotedesk?style=for-the-badge&color=6f95ff&label=rilis"></a>
-  <img alt="Host" src="https://img.shields.io/badge/host-Linux%20%C2%B7%20Wayland-36d6c3?style=for-the-badge&logo=linux&logoColor=white">
+  <img alt="Host" src="https://img.shields.io/badge/host-Windows%20%C2%B7%20Linux-36d6c3?style=for-the-badge&logo=linux&logoColor=white">
   <img alt="Klien" src="https://img.shields.io/badge/klien-Windows%20%C2%B7%20HP%20%C2%B7%20browser-6f95ff?style=for-the-badge&logo=windows&logoColor=white">
   <img alt="License" src="https://img.shields.io/github/license/MaulanaRoyyanTsubaisa/remotedesk?style=for-the-badge&color=8a8fa3">
 </p>
@@ -89,7 +89,39 @@
 
 ## 🚀 Mulai cepat
 
-### 1 · PC rumah (host, Arch Linux)
+### 1a · PC rumah dengan Windows 10/11 (host)
+
+1. Unduh **`RemoteDesk-Host-windows.zip`** dari [Releases](../../releases), ekstrak ke folder tetap (mis. `C:\Users\kamu\RemoteDesk-Host`).
+2. Klik dua kali **`RemoteDesk-Host.exe`** → muncul **password** dan alamat → pilih **Yes** supaya otomatis jalan tiap login.
+3. Selesai. Tanpa instal, tanpa admin. Klik dua kali lagi untuk mematikan.
+
+Pakai domain tetap yang sama dengan host Linux (sekali saja, dari cmd di folder itu):
+
+```bat
+:: token diambil dari PC Linux:  cloudflared tunnel token remotedesk
+RemoteDesk-Host.exe --set tunnel_token=eyJh... --set tunnel_hostname=remote.domainkamu.com
+RemoteDesk-Host.exe --set password=password-yang-sama-dengan-host-linux
+```
+
+<details>
+<summary><b>Detail host Windows</b></summary>
+
+| | |
+|---|---|
+| Capture | Desktop Duplication (`ddagrab`), frame tetap di GPU; cadangan GDI untuk VM/tanpa GPU |
+| Encode | AMD AMF · NVIDIA NVENC · Intel QSV · Media Foundation · x264 (dipilih otomatis, dicoba berurutan) |
+| Suara | WASAPI loopback → Opus 10 ms |
+| Input | `SendInput` dengan scancode (Win, Alt+Tab, media key ikut) |
+| Lainnya | clipboard Win32, cegah sleep selama terhubung, autostart `HKCU\…\Run` (tanpa admin) |
+| Perintah | `--show-config` · `--list-monitors` · `--set kunci=nilai` · `--console` · `--autostart on/off` · `--stop` |
+| Config & log | `%APPDATA%\RemoteDesk\config.json`, `host.log` |
+
+Batasan tanpa admin: layar kunci (Win+L) dan dialog UAC tidak ikut terekam/terklik, jendela yang
+*Run as administrator* tidak bisa dikendalikan, dan host jalan setelah login (aktifkan login otomatis
+lewat `netplwiz` kalau PC sering restart).
+</details>
+
+### 1b · PC rumah dengan Arch Linux (host)
 
 ```bash
 git clone https://github.com/MaulanaRoyyanTsubaisa/remotedesk.git
@@ -123,12 +155,12 @@ Buka alamat host di Chrome, lalu login. Selesai. Toolbar sentuh muncul otomatis 
 
 ```mermaid
 flowchart LR
-  subgraph R["🏠 PC rumah · Linux"]
+  subgraph R["🏠 PC rumah · Windows / Linux"]
     direction TB
-    S["Layar<br/>xdg-desktop-portal"] --> E["GPU encode<br/>H.264"]
-    A["Suara<br/>PipeWire"] --> O["Opus 10 ms"]
-    U["uinput<br/>mouse + keyboard"]
-    C["Clipboard<br/>wl-clipboard"]
+    S["Layar<br/>DXGI · portal Wayland"] --> E["GPU encode<br/>H.264"]
+    A["Suara<br/>WASAPI · PipeWire"] --> O["Opus 10 ms"]
+    U["SendInput · uinput<br/>mouse + keyboard"]
+    C["Clipboard"]
     E & O --> H["Host · aiohttp<br/>WebSocket"]
     H --> U
     H <--> C
@@ -143,11 +175,11 @@ flowchart LR
 
 | Lapisan | Teknologi |
 |---|---|
-| Capture | xdg-desktop-portal ScreenCast + PipeWire (token disimpan, monitor dipilih otomatis tanpa klik) |
-| Video | GStreamer → `vah264enc` / `nvh264enc` / `x264enc`, CBR, tanpa B-frame |
-| Audio | `pulsesrc` monitor → `opusenc` 10 ms |
+| Capture | Windows: Desktop Duplication (`ddagrab`) · Linux: xdg-desktop-portal ScreenCast + PipeWire |
+| Video | Windows: ffmpeg → AMF / NVENC / QSV / Media Foundation · Linux: GStreamer → `vah264enc` / `nvh264enc` / `x264enc`; CBR, tanpa B-frame |
+| Audio | Windows: WASAPI loopback · Linux: `pulsesrc` monitor; → Opus 10 ms |
 | Transport | WebSocket biner di atas HTTPS, `TCP_NODELAY`, buang frame lama saat jaringan tersendat |
-| Input | `/dev/uinput` (pointer absolut + keyboard), dari kode `KeyboardEvent.code` |
+| Input | Windows: `SendInput` scancode · Linux: `/dev/uinput` (pointer absolut + keyboard); dari kode `KeyboardEvent.code` |
 | Klien | C (WinHTTP + low-level keyboard hook) → Edge `--app`, decode WebCodecs |
 | Jaringan | Cloudflare named tunnel (alamat tetap) atau quick tunnel + ntfy.sh |
 
@@ -181,7 +213,8 @@ Tombol toolbar (**Kanan, Tengah, 2×, Drag, Scroll, Ctrl, Shift, Alt, Win**): ke
 
 ## 🛠 Pengaturan host
 
-`~/.config/remotedesk/config.json`
+Linux: `~/.config/remotedesk/config.json` · Windows: `%APPDATA%\RemoteDesk\config.json`
+(ubah langsung dengan `--set kunci=nilai`).
 
 | Kunci | Default | Arti |
 |---|---|---|
@@ -192,6 +225,7 @@ Tombol toolbar (**Kanan, Tengah, 2×, Drag, Scroll, Ctrl, Shift, Alt, Win**): ke
 | `tunnel` | `true` | Buka Cloudflare Tunnel |
 | `tunnel_name` | kosong | Nama named tunnel untuk alamat tetap |
 | `tunnel_hostname` | kosong | Domain tetap, misalnya `remote.domainkamu.com` |
+| `tunnel_token` | kosong | Pengganti `tunnel_name` tanpa file kredensial (`cloudflared tunnel token <nama>`), praktis untuk host Windows |
 | `ntfy_topic` | acak | Topik tempat alamat quick tunnel dititipkan |
 | `audio_kbps` | `128` | Bitrate suara |
 
@@ -224,13 +258,16 @@ zig cc -target x86_64-windows-gnu -Os -s -municode -Wl,--subsystem,windows \
 
 ```
 remotedesk/
-├── host/                     # host Linux (Python + GStreamer)
-│   ├── remotedesk_host.py    # server, tunnel, clipboard, file
-│   ├── media.py              # pipeline video & audio
-│   ├── portal.py             # xdg-desktop-portal ScreenCast
-│   ├── input_linux.py        # uinput mouse & keyboard
+├── host/
+│   ├── remotedesk_host.py    # inti (sama untuk semua OS): server, tunnel, clipboard, file
+│   ├── plat_windows.py       # Windows: DXGI/ffmpeg, WASAPI, SendInput, clipboard
+│   ├── plat_linux.py         # Linux: portal + GStreamer, uinput, wl-clipboard
+│   ├── media.py · portal.py · input_linux.py   # bagian Linux
+│   ├── windows/BACA-SAYA.txt # panduan di dalam zip host Windows
 │   ├── tools/remotedesk-picker
 │   └── web/index.html        # klien (decoder, toolbar, pengaturan)
+├── tests/                    # uji inti (backend palsu) + smoke test host sungguhan
+├── .github/workflows/        # build & uji host Windows di runner Windows
 ├── client-windows/
 │   ├── src/                  # launcher C + ikon
 │   └── dist/                 # RemoteDesk.ini + cadangan .cmd
@@ -249,7 +286,7 @@ jadi jalan di jaringan kantor yang ketat sekalipun.
 <details>
 <summary><b>PC rumah harus menyala terus?</b></summary>
 
-Ya, dan harus sudah login. Layar boleh terkunci: password lock screen bisa diketik dari jarak jauh. Selama ada klien terhubung, host mencegah PC tidur.
+Ya, dan harus sudah login. Selama ada klien terhubung, host mencegah PC tidur. Di Linux layar boleh terkunci (password lock screen bisa diketik dari jarak jauh); di Windows jangan dikunci, karena layar kunci tidak bisa direkam tanpa hak admin.
 </details>
 
 <details>
@@ -267,7 +304,7 @@ Lewat internet sekitar 30–60 ms, tergantung jarak ke server Cloudflare terdeka
 ## 🗺 Rencana
 
 - [ ] Jalur P2P/UDP (WebRTC) untuk latensi lebih rendah
-- [ ] Host Windows
+- [x] Host Windows
 - [ ] Clipboard gambar
 
 ## 📄 Lisensi
