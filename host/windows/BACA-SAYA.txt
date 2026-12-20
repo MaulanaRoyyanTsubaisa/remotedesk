@@ -1,0 +1,43 @@
+RemoteDesk Host untuk Windows 10/11
+===================================
+Dipasang di PC RUMAH (yang mau di-remote). Tanpa instal, tanpa admin.
+
+1. Ekstrak folder ini ke tempat tetap, misalnya  C:\Users\<kamu>\RemoteDesk-Host
+   (jangan dijalankan dari dalam zip; ffmpeg.exe dan cloudflared.exe harus satu folder).
+2. Klik dua kali RemoteDesk-Host.exe.
+   - Kalau muncul "Windows protected your PC": klik "More info" -> "Run anyway".
+   - Muncul kotak berisi PASSWORD dan alamat. Pilih "Yes" supaya otomatis jalan tiap login.
+3. Selesai. Di PC kantor buka RemoteDesk.exe seperti biasa.
+
+Mematikan host : klik dua kali RemoteDesk-Host.exe lagi -> "Yes".
+Config & log   : %APPDATA%\RemoteDesk  (config.json, host.log)
+
+Alamat tetap (domain sendiri, mis. remote.maulanaroyyantsubaisa.my.id)
+----------------------------------------------------------------------
+Tunnel Cloudflare yang sama dengan di Linux bisa dipakai. Ambil token-nya sekali:
+  - di Linux (yang sudah login cloudflared):   cloudflared tunnel token remotedesk
+  - atau di dashboard Cloudflare Zero Trust -> Networks -> Tunnels -> remotedesk.
+Lalu di PC Windows, buka cmd di folder ini:
+  RemoteDesk-Host.exe --set tunnel_token=<TOKEN> --set tunnel_hostname=remote.maulanaroyyantsubaisa.my.id
+Supaya password sama dengan host Linux (klien tidak perlu diubah):
+  RemoteDesk-Host.exe --set password=<password-lama>
+Lalu matikan dan jalankan lagi RemoteDesk-Host.exe.
+(Jangan jalankan host Linux dan Windows bersamaan dengan tunnel yang sama.)
+
+Perintah lain (dari cmd / PowerShell)
+-------------------------------------
+  RemoteDesk-Host.exe --show-config        tampilkan password, topik, dll.
+  RemoteDesk-Host.exe --list-monitors      daftar monitor
+  RemoteDesk-Host.exe --set monitor=Xiaomi pilih monitor (merek atau DISPLAY1)
+  RemoteDesk-Host.exe --console            jalan dengan log di jendela ini
+  RemoteDesk-Host.exe --autostart on|off   atur jalan otomatis saat login
+  RemoteDesk-Host.exe --stop               matikan host yang sedang jalan
+
+Batasan Windows (tanpa admin)
+-----------------------------
+- Layar kunci (Win+L) dan jendela UAC "Yes/No" tidak bisa direkam/diklik dari jauh;
+  gambar kembali sendiri setelah layar terbuka. Jangan kunci PC sebelum pergi.
+- Jendela aplikasi yang "Run as administrator" tidak bisa diklik/diketik dari jauh.
+- Host jalan setelah kamu login. Kalau PC sering restart sendiri, aktifkan login otomatis
+  (Win+R -> netplwiz) supaya host langsung aktif.
+- Ctrl+Alt+Del tidak bisa dikirim.
