@@ -92,7 +92,9 @@ jobs:
           $log = (Get-Content "$env:APPDATA/RemoteDesk/host.log" -Tail 40) -join " || "
           "::notice title=hostlog::$log"
           $clip = Get-Clipboard
-          "::notice title=clipboard::$clip"
+          Add-Type -AssemblyName System.Windows.Forms
+          $pos = [System.Windows.Forms.Cursor]::Position
+          "::notice title=clipboard+cursor::clipboard='$clip' cursor=$($pos.X),$($pos.Y) (harap ~767,383)"
           exit $rc
 
       - name: Fail if smoke failed
