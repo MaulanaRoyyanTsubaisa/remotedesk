@@ -1247,7 +1247,13 @@ def main():
         asyncio.run(Host(load_config(), args).main())
         return
     if IS_WIN and (args.install_service or args.uninstall_service):
-        sys.exit(win_install(args))
+        code = win_install(args)
+        # dipanggil langsung (bukan proses admin anak, yang membawa --from-conf): langsung tampilkan password & alamat
+        if (code == 0 and args.install_service and not args.quiet and not args.from_conf
+                and plat.service_installed()):
+            use_conf_dir(plat.config_dir())
+            show_info(InfoSource(service=True))
+        sys.exit(code)
 
     first_run = not CONF_FILE.exists()
     try:
