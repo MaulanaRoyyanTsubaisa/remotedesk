@@ -129,7 +129,9 @@ jobs:
           }
           # tombol "Simpan & sambungkan" dari jendela terpisah: host lama berhenti, host baru jalan
           $old = $st.url
-          Start-Process $exe -ArgumentList "--restart-host" -RedirectStandardOutput restart.txt -Wait
+          # -Wait juga menunggu proses anak (host baru yang memang terus jalan): tunggu prosesnya saja
+          $r = Start-Process $exe -ArgumentList "--restart-host" -RedirectStandardOutput restart.txt -PassThru
+          if (-not $r.WaitForExit(30000)) { "::error title=restart::--restart-host tidak selesai"; $rc = 1 }
           "::notice title=restart::$(Get-Content restart.txt -Raw)"
           $st2 = $null
           for ($i = 0; $i -lt 60; $i++) {
