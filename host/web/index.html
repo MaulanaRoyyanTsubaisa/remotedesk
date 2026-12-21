@@ -370,20 +370,25 @@ async function setupDecoder(codec) {
   }
   if (decoder && decoder.state !== "closed") try { decoder.close(); } catch (e) {}
   decoder = null;
-  if (!cfg) { configuring = false; toast("Perangkat ini tidak bisa decode " + codec); return; }
+  if (!cfg) { configuring = false; toast("Perangkat ini tidak bisa decode " + codec); report("tidak bisa decode " + codec); return; }
   decoder = new VideoDecoder({ output: drawFrame,
-    error: (e) => { console.warn("decoder error", e); setTimeout(resetDecoder, 0); } });
+    error: (e) => { console.warn("decoder error", e); report("decoder error " + codec + ": " + e.message); setTimeout(resetDecoder, 0); } });
   decoder.configure(cfg);
   codecStr = codec; hwMode = cfg.hardwareAcceleration;
   configuring = false;
-  wantKey = true; send({ t: "kf" });
+  wantKey = true;
+  // keyframe yang memicu setup langsung di-decode: jangan menunggu keyframe berikutnya
+  if (pendingKey) { const k = pendingKey; pendingKey = null; onVideo(k, true); } else send({ t: "kf" });
 }
+let pendingKey = null, lastReport = "";
+function report(v) { if (v !== lastReport) { lastReport = v; send({ t: "dbg", v }); } }
 function onVideo(data, key) {
   if (configuring) return;
   if (wantKey && !key) return;
   if (key) {
     const c = spsCodec(data);
-    if (c && (c !== codecStr || !decoder || decoder.state === "closed")) { setupDecoder(c); return; }
+    if (c && (c !== codecStr || !decoder || decoder.state === "closed")) { pendingKey = data; setupDecoder(c); return; }
+    if (!c && !decoder) { report("keyframe tanpa SPS"); send({ t: "kf" }); return; }
     wantKey = false;
   }
   if (!decoder || decoder.state !== "configured") return;
