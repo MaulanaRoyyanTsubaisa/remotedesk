@@ -1259,10 +1259,16 @@ def main():
     if IS_WIN and (args.install_service or args.uninstall_service):
         code = win_install(args)
         # dipanggil langsung (bukan proses admin anak, yang membawa --from-conf): langsung tampilkan password & alamat
-        if (code == 0 and args.install_service and not args.quiet and not args.from_conf
-                and plat.service_installed()):
-            use_conf_dir(win_service_data_dir())
-            show_info(InfoSource(service=True))
+        # (kode keluar proses admin tidak dipakai sebagai syarat: yang penting service-nya terpasang)
+        if args.install_service and not args.quiet and not args.from_conf and plat.service_installed():
+            try:
+                use_conf_dir(win_service_data_dir())
+                show_info(InfoSource(service=True))
+            except Exception as ex:
+                import traceback
+                plat.message_box("Jendela info gagal dibuka:\n" + "".join(traceback.format_exception(ex))[-1500:]
+                                 + "\n\nKlik dua kali RemoteDesk-Host.exe untuk melihat password & alamat.",
+                                 flags=0x30)
         sys.exit(code)
 
     first_run = not CONF_FILE.exists()
