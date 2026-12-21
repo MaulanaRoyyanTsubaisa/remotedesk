@@ -278,15 +278,19 @@ def install(user_conf=None, for_user=None, port=8765):
         exe_cmd = self_cmd()
 
     # 2. config bersama di ProgramData, hanya SYSTEM, Administrators dan pemilik PC yang bisa baca (ada password)
+    # izin folder dipasang & dicek DULU, baru password disalin ke dalamnya
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    cfg = DATA_DIR / "config.json"
-    if not cfg.exists() and user_conf and Path(user_conf).is_file():
-        shutil.copy2(user_conf, cfg)
-        done.append("Config lama (password, tunnel) dipindah ke mode penuh")
     grants = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]
     if for_user:
         grants.append(f"{for_user}:(OI)(CI)M")
-    _run(["icacls", str(DATA_DIR), "/inheritance:r", "/grant:r", *grants])
+    _run(["icacls", str(DATA_DIR), "/inheritance:r", "/grant:r", *grants], check=True)
+    cfg = DATA_DIR / "config.json"
+    # config mode biasa yang lebih baru (mis. password diganti setelah uninstall) yang dipakai
+    if user_conf and Path(user_conf).is_file() and (
+            not cfg.exists() or Path(user_conf).stat().st_mtime > cfg.stat().st_mtime):
+        shutil.copy2(user_conf, cfg)
+        _run(["icacls", str(cfg), "/reset"], check=True)   # ikut izin folder, bukan izin asal
+        done.append("Config (password, tunnel) dipakai di mode penuh")
 
     # 3-4. Ctrl+Alt+Del dari service diizinkan; jangan restart sendiri / sleep
     _snapshot()
@@ -301,7 +305,7 @@ def install(user_conf=None, for_user=None, port=8765):
     # 5. firewall untuk akses LAN (internet lewat tunnel tidak butuh ini)
     _run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FW_RULE}"])
     _run(["netsh", "advfirewall", "firewall", "add", "rule", f"name={FW_RULE}", "dir=in", "action=allow",
-          "protocol=TCP", f"localport={port}", "profile=private,domain"])
+          "protocol=TCP", f"localport={port}", "profile=private"])
 
     # 6. service: otomatis sejak boot, hidup lagi kalau mati
     bin_path = subprocess.list2cmdline(exe_cmd + ["--service"])
@@ -326,8 +330,11 @@ def uninstall(user_conf=None):
         raise PermissionError("butuh hak admin")
     if service_state() is not None:
         _run(["sc.exe", "stop", SERVICE_NAME])
-        _wait_state({1, None})
+        if not _wait_state({1, None}, 30):
+            raise RuntimeError("service tidak mau berhenti; coba lagi atau restart PC lalu ulangi")
         _run(["sc.exe", "delete", SERVICE_NAME])
+        if not _wait_state({None}, 15):
+            raise RuntimeError("service belum terhapus (masih dibuka program lain?); tutup services.msc lalu ulangi")
     _run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FW_RULE}"])
     _restore()   # kebijakan Windows Update, Ctrl+Alt+Del, dan timeout sleep kembali seperti semula
     # config dikembalikan ke mode biasa supaya password tetap sama
@@ -335,6 +342,7 @@ def uninstall(user_conf=None):
     if user_conf and cfg.is_file():
         Path(user_conf).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(cfg, user_conf)
+        cfg.unlink()   # satu sumber saja; pasang ulang memakai config mode biasa
     me = Path(sys.executable).resolve()
     if INSTALL_DIR.is_dir() and INSTALL_DIR.resolve() not in me.parents:
         shutil.rmtree(INSTALL_DIR, ignore_errors=True)
@@ -549,17 +557,19 @@ def system_token(sid):
     if pid:
         hp = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if hp:
-            src = W.HANDLE()
-            if advapi32.OpenProcessToken(hp, 0x0002 | 0x0008 | 0x0001, ctypes.byref(src)):
-                try:
-                    return _dup_primary(src, "DuplicateTokenEx(winlogon)")
-                except OSError as ex:
-                    errors.append(str(ex))
-                finally:
-                    kernel32.CloseHandle(src)
-            else:
-                errors.append(str(_err("OpenProcessToken(winlogon)")))
-            kernel32.CloseHandle(hp)
+            try:
+                src = W.HANDLE()
+                if advapi32.OpenProcessToken(hp, 0x0002 | 0x0008 | 0x0001, ctypes.byref(src)):
+                    try:
+                        return _dup_primary(src, "DuplicateTokenEx(winlogon)")
+                    except OSError as ex:
+                        errors.append(str(ex))
+                    finally:
+                        kernel32.CloseHandle(src)
+                else:
+                    errors.append(str(_err("OpenProcessToken(winlogon)")))
+            finally:
+                kernel32.CloseHandle(hp)
         else:
             errors.append(str(_err("OpenProcess(winlogon)")))
     else:
@@ -692,10 +702,15 @@ class Supervisor:
                             self.fast_fails += 1
                             self.started = time.monotonic()
             r = kernel32.WaitForMultipleObjects(3, arr, False, 500)
-            if r == 0:
-                self.sas()
-            elif r == 1 and sid != INVALID_SESSION:
-                self.lock(sid)
+            if r in (0, 1):
+                # dicek ulang saat dijalankan: hanya untuk layar yang sedang dilayani worker
+                cur = kernel32.WTSGetActiveConsoleSessionId()
+                if not self.worker or self.worker[1] != cur or not _alive(self.worker[0]):
+                    log("Permintaan", "Ctrl+Alt+Del" if r == 0 else "kunci", "diabaikan: session layar berubah")
+                elif r == 0:
+                    self.sas()
+                else:
+                    self.lock(cur)
             elif r == 2:
                 log("Config berubah: tunnel & worker dimulai ulang")
                 tunnel.stop()
