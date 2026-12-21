@@ -537,7 +537,8 @@ def _ff_probe(cmd, timeout=12):
 # Video: ffmpeg ddagrab -> encoder GPU -> FLV (pipe) -> Annex-B per frame
 # =====================================================================
 _ff_filters = None
-_chain_cache = {}   # (adapter, output, w, h, fps) -> index kandidat yang berhasil
+_chain_cache = {}   # (adapter, output, w, h, fps, desktop) -> index kandidat yang berhasil
+_chain_bad = {}     # kunci yang sama -> index kandidat yang lolos uji tapi tidak mengirim frame sungguhan
 
 
 def ff_filters():
@@ -631,9 +632,12 @@ class FFVideo:
         key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps, _desktop)
         cands = _candidates(self.mon, self.w, self.h, self.fps)
         if key in _chain_cache:
-            return cands[_chain_cache[key]]
+            return (_chain_cache[key],) + cands[_chain_cache[key]]
         mon = dict(self.mon, fps=self.fps)
+        bad = _chain_bad.get(key, set())
         for i, (enc, chain, mode) in enumerate(cands):
+            if i in bad:
+                continue
             if self.stopped:
                 raise RuntimeError("dibatalkan")
             cmd = _ff_cmd(mon, chain, mode, _enc_args(enc, self.kbps, self.fps),
@@ -645,7 +649,7 @@ class FFVideo:
             if ok:
                 if mode != "gdi":  # GDI bisa "berhasil" saat layar terkunci: jangan dikunci jadi pilihan tetap
                     _chain_cache[key] = i
-                return enc, chain, mode
+                return i, enc, chain, mode
         raise RuntimeError("Tidak ada encoder H.264 yang jalan (layar terkunci / UAC sedang tampil?)")
 
     def start(self):
@@ -665,9 +669,10 @@ class FFVideo:
             self.on_ready()
 
     def _start(self):
-        enc, chain, mode = self._pick()
+        idx, enc, chain, mode = self._pick()
         if self.stopped:
             return
+        self.idx = idx
         self.kind = enc if mode != "gdi" else f"{enc} (gdi)"
         cmd = _ff_cmd(dict(self.mon, fps=self.fps), chain, mode, _enc_args(enc, self.kbps, self.fps),
                       ["-flush_packets", "1", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"])
@@ -676,15 +681,38 @@ class FFVideo:
         self.nframes = 0
         self.nkeys = 0
         self.proc = _ff_popen(cmd)
-        threading.Thread(target=self._read_err, daemon=True).start()
-        threading.Thread(target=self._read_flv, daemon=True).start()
+        proc = self.proc
+        threading.Thread(target=self._read_err, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._read_flv, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._watchdog, args=(proc,), daemon=True).start()
 
-    def _read_err(self):
-        for ln in self.proc.stderr:
+    def _watchdog(self, proc):
+        """Encoder bisa lolos uji 3 frame tapi lalu diam (pernah terjadi dengan AMF): layar hitam.
+        Kalau 5 detik tanpa frame, coret pilihan itu dan pakai kandidat berikutnya."""
+        time.sleep(5)
+        if self.stopped or self.proc is not proc or self.nframes or proc.poll() is not None:
+            return
+        log(f"Video {self.kind}: 5 detik tanpa frame, ganti encoder. ffmpeg: "
+            + (" | ".join(list(self.err_tail)[-3:]) or "tanpa pesan"))
+        _chain_bad.setdefault(self.key, set()).add(self.idx)
+        _chain_cache.pop(self.key, None)
+        self.proc = None
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            self._start()
+        except Exception as ex:
+            if not self.stopped:
+                self.on_error(str(ex))
+
+    def _read_err(self, proc):
+        for ln in proc.stderr:
             self.err_tail.append(ln.decode(errors="replace").strip())
 
-    def _read_flv(self):
-        f = self.proc.stdout
+    def _read_flv(self, proc):
+        f = proc.stdout
         sps_pps = b""
 
         def rd(n):
@@ -746,6 +774,8 @@ class FFVideo:
                     self.on_frame(au, key)
         except (EOFError, OSError, ValueError):
             pass
+        if self.proc is not proc:
+            return  # sudah diganti watchdog
         if not self.stopped and self.nframes == 0 and time.monotonic() - self.t_start < 8:
             _chain_cache.pop(self.key, None)  # pilihan yang tersimpan ternyata gagal: uji ulang lain kali
         if not self.stopped:
