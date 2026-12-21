@@ -197,7 +197,7 @@ class Host:
         log("Ganti monitor ->", name)
         # simpan merek/model (bukan nama port) supaya tetap benar walau kabel pindah port
         self.cfg["monitor"] = mons[name]["brand"] or name
-        CONF_FILE.write_text(json.dumps(self.cfg, indent=2))
+        save_pref("monitor", self.cfg["monitor"])
         self.stop_video()
         try:
             self.open_portal()
@@ -513,7 +513,7 @@ class Host:
             if p in PRESETS and p != self.preset:
                 self.preset = p
                 self.cfg["preset"] = p   # diingat untuk sambungan berikutnya
-                CONF_FILE.write_text(json.dumps(self.cfg, indent=2))
+                save_pref("preset", p)
                 log("Ganti kualitas ->", p)
                 self.restart_video()
 
@@ -714,7 +714,7 @@ class Host:
         lan = lan_ip()
         log("=" * 60)
         log(f"RemoteDesk host siap. LAN: http://{lan}:{self.cfg['port']}")
-        log(f"Password : {self.cfg['password']}")
+        log("Password : (lihat dengan --show-config)")
         log(f"Topik    : {self.cfg['ntfy_topic']}  (isi di RemoteDesk.cmd di PC kantor)")
         log(f"Config   : {CONF_FILE}")
         log("=" * 60)
@@ -763,6 +763,17 @@ def lan_ip():
 
 def save_config(cfg):
     CONF_FILE.write_text(json.dumps(cfg, indent=2))
+
+
+def save_pref(key, value):
+    """Simpan satu preferensi tanpa menimpa isi config lain: baca ulang dari disk dulu, supaya
+    password/tunnel yang baru diganti lewat --set tidak tertimpa nilai lama di memori."""
+    try:
+        cfg = json.loads(CONF_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    cfg[key] = value
+    save_config(cfg)
 
 
 TEXT_KEYS = {"password", "monitor", "tunnel_name", "tunnel_hostname", "tunnel_token", "ntfy_topic"}

@@ -189,7 +189,7 @@ flowchart LR
 - **Service** `RemoteDeskHost` (otomatis, restart sendiri kalau mati) memantau session layar dan menyalakan ulang worker saat user login/logout/ganti user.
 - **Worker** jalan sebagai SYSTEM di session layar, mengikuti desktop input (Default ⇄ Winlogon ⇄ UAC) setiap 200 ms: video dan input ikut pindah sendiri.
 - **Ctrl+Alt+Del** dikirim lewat `SendSAS`, **kunci layar** lewat `LockWorkStation` di session user.
-- Saat dipasang, installer juga mengatur: `SoftwareSASGeneration=1`, Windows Update tidak auto-restart saat ada yang login (jam aktif 06–23), sleep/hibernate saat dicolok listrik dimatikan, firewall untuk port host (jaringan Private dan Domain).
+- Saat dipasang, installer juga mengatur: `SoftwareSASGeneration=1`, Windows Update tidak auto-restart saat ada yang login (jam aktif 06–23), sleep/hibernate saat dicolok listrik dimatikan, firewall untuk port host (hanya jaringan Private).
 - `RemoteDesk-Host.exe --uninstall-service` mengembalikan semuanya ke nilai sebelum dipasang dan memindahkan config kembali ke `%APPDATA%`.
 
 | Lokasi | Isi |
