@@ -12,6 +12,7 @@ Antarmukanya sama dengan plat_linux.py.
 import asyncio
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -555,7 +556,10 @@ def _enc_args(enc, kbps, fps):
     g = str(fps)  # keyframe tiap 1 detik (klien baru / tertinggal tidak menunggu lama)
     rate = ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{max(kbps // 2, 500)}k", "-g", g, "-bf", "0"]
     if enc == "amf":
-        return ["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr"] + rate
+        # AMF: SPS/PPS diulang di tiap keyframe, keyframe dipaksa IDR tiap 1 detik, tanpa antrean 16 frame
+        return ["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr",
+                "-header_spacing", g, "-forced_idr", "1", "-async_depth", "1",
+                "-force_key_frames", "expr:gte(t,n_forced*1)"] + rate
     if enc == "nvenc":
         return ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-zerolatency", "1",
                 "-delay", "0"] + rate
@@ -624,7 +628,7 @@ class FFVideo:
         self.err_tail = deque(maxlen=20)
 
     def _pick(self):
-        key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps)
+        key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps, _desktop)
         cands = _candidates(self.mon, self.w, self.h, self.fps)
         if key in _chain_cache:
             return cands[_chain_cache[key]]
@@ -667,9 +671,10 @@ class FFVideo:
         self.kind = enc if mode != "gdi" else f"{enc} (gdi)"
         cmd = _ff_cmd(dict(self.mon, fps=self.fps), chain, mode, _enc_args(enc, self.kbps, self.fps),
                       ["-flush_packets", "1", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"])
-        self.key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps)
+        self.key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps, _desktop)
         self.t_start = time.monotonic()
         self.nframes = 0
+        self.nkeys = 0
         self.proc = _ff_popen(cmd)
         threading.Thread(target=self._read_err, daemon=True).start()
         threading.Thread(target=self._read_flv, daemon=True).start()
@@ -711,18 +716,32 @@ class FFVideo:
                 if ptype != 1:
                     continue
                 nals, types, p = [], set(), 0
-                while p + 4 <= len(body):
-                    n = int.from_bytes(body[p:p + 4], "big")
-                    nal = body[p + 4:p + 4 + n]
-                    p += 4 + n
-                    if nal:
-                        types.add(nal[0] & 0x1F)
-                        nals.append(b"\x00\x00\x00\x01" + nal)
+                if body[:4] == b"\x00\x00\x00\x01" or body[:3] == b"\x00\x00\x01":
+                    # sebagian encoder (mis. AMF tanpa extradata) membuat FLV berisi Annex-B, bukan AVCC
+                    for nal in re.split(b"\x00\x00\x01", body):
+                        nal = nal.rstrip(b"\x00")
+                        if nal:
+                            types.add(nal[0] & 0x1F)
+                            nals.append(b"\x00\x00\x00\x01" + nal)
+                else:
+                    while p + 4 <= len(body):
+                        n = int.from_bytes(body[p:p + 4], "big")
+                        nal = body[p + 4:p + 4 + n]
+                        p += 4 + n
+                        if nal:
+                            types.add(nal[0] & 0x1F)
+                            nals.append(b"\x00\x00\x00\x01" + nal)
+                if 7 in types:   # SPS/PPS di dalam aliran: simpan untuk keyframe berikutnya
+                    sps_pps = b"".join(x for x in nals if x[4] & 0x1F in (7, 8))
                 key = (data[0] >> 4) == 1 or 5 in types
                 au = b"".join(nals)
                 if key and 7 not in types:
                     au = sps_pps + au
                 if au:
+                    if self.nframes == 0 or (key and self.nkeys < 2):
+                        log(f"Video {self.kind}: frame {self.nframes} key={key} {len(au)} byte NAL={sorted(types)} "
+                            f"SPS={'ada' if 7 in types or sps_pps else 'TIDAK ADA'}")
+                    self.nkeys += key
                     self.nframes += 1
                     self.on_frame(au, key)
         except (EOFError, OSError, ValueError):

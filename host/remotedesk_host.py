@@ -497,6 +497,8 @@ class Host:
                 inp.release_all()
             plat.lock_screen()
         elif t == "dbg":
+            if m.get("v"):
+                log(f"Klien {c.ip}: {str(m.get('v'))[:300]}")
             log(f"dbg {c.ip}: need_key={c.need_key} vpend={c.vpending} q={c.queue.qsize()} audio={c.want_audio} video={bool(self.video)}")
         elif t == "ping":
             asyncio.ensure_future(self._safe_send_str(c, json.dumps({"t": "pong", "c": m.get("c"),
