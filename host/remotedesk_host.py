@@ -1160,6 +1160,14 @@ def win_user():
     return f"{dom}\\{user}" if dom and user else user
 
 
+def build_stamp():
+    """Tanggal exe dibuat: cara cepat memastikan di log bahwa versi terbaru yang jalan."""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(sys.executable)))
+    except Exception:
+        return "?"
+
+
 def win_service_data_dir():
     import win_service
     return win_service.DATA_DIR
@@ -1253,7 +1261,7 @@ def main():
         plat.own_job_and_parent_watch()
         args.no_tunnel = True  # tunnel dipegang service, tetap hidup walau worker diganti
         log("Worker mode penuh: pengguna", os.environ.get("REMOTEDESK_USER") or "(belum login)",
-            "home", plat.home_dir())
+            "home", plat.home_dir(), "| build", build_stamp())
         asyncio.run(Host(load_config(), args).main())
         return
     if IS_WIN and (args.install_service or args.uninstall_service):
