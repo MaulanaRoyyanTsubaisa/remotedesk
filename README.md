@@ -104,8 +104,8 @@
 ### 1a · PC rumah dengan Windows 10/11 (host)
 
 1. Unduh **`RemoteDesk-Host-windows.zip`** dari [Releases](../../releases) dan ekstrak.
-2. Klik dua kali **`RemoteDesk-Host.exe`** → **Pasang MODE PENUH? → Yes** → izinkan admin sekali → muncul **password** dan alamat.
-3. Selesai. Klik dua kali lagi kapan saja untuk melihat password.
+2. Klik dua kali **`RemoteDesk-Host.exe`** → **Pasang MODE PENUH? → Yes** → izinkan admin sekali → muncul jendela **RemoteDesk Host**: password, alamat, LAN, dan topik, masing-masing dengan tombol **Salin**, plus status tunnel langsung (hijau = tersambung).
+3. Selesai. Klik dua kali lagi kapan saja untuk membuka jendela itu.
 
 **Mode penuh** (service SYSTEM, cara kerjanya sama seperti RustDesk/Parsec):
 - jalan sejak PC menyala, jadi setelah restart kamu bisa login Windows dari jauh
@@ -114,7 +114,16 @@
 - tombol **Ctrl+Alt+Del** dan **🔒 Kunci** di klien
 - Windows Update tidak restart sendiri selama ada yang login, PC tidak sleep
 
-Pakai domain tetap (sekali saja, dari cmd di folder itu):
+Tanpa domain sendiri, alamatnya acak (`https://xxxx.trycloudflare.com`) dan berganti tiap host dinyalakan ulang. Klien menemukannya sendiri lewat `topic=`.
+
+**Pakai domain tetap** (tanpa cmd):
+1. [dash.cloudflare.com](https://dash.cloudflare.com) → **Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared**, beri nama `remotedesk`.
+2. Salin perintah install yang berisi `eyJ...` (jangan dijalankan).
+3. **Public Hostname**: `remote.domainkamu.com` → Service **HTTP** → `localhost:8765`.
+4. Di jendela RemoteDesk Host, bagian **Pakai domain sendiri**: isi domain, tempel perintah tadi di Token (token diambil otomatis), lalu **Simpan & sambungkan**.
+
+<details>
+<summary>Lewat cmd</summary>
 
 ```bat
 cloudflared.exe tunnel login
@@ -124,6 +133,9 @@ cloudflared.exe tunnel token remotedesk
 :: semua --set dalam SATU perintah; mode penuh langsung memakai config baru
 RemoteDesk-Host.exe --set tunnel_token=eyJh... --set tunnel_hostname=remote.domainkamu.com
 ```
+</details>
+
+> **Halaman error Cloudflare?** **1033** = tunnel untuk alamat itu tidak jalan: domain dibuka padahal token belum diisi, atau alamat trycloudflare lama. **502** = Public Hostname belum diarahkan ke `HTTP localhost:8765`. Status dan penyebabnya tampil di jendela RemoteDesk Host.
 
 <details>
 <summary><b>Detail host Windows</b></summary>
@@ -311,6 +323,7 @@ remotedesk/
 │   ├── remotedesk_host.py    # inti (sama untuk semua OS): server, tunnel, clipboard, file
 │   ├── plat_windows.py       # Windows: DXGI/ffmpeg, WASAPI, SendInput, clipboard, desktop aktif
 │   ├── win_service.py        # Windows mode penuh: service SYSTEM, worker per session, installer
+│   ├── info_window.py        # Windows: jendela info (password, alamat, tombol Salin, status tunnel)
 │   ├── plat_linux.py         # Linux: portal + GStreamer, uinput, wl-clipboard
 │   ├── media.py · portal.py · input_linux.py   # bagian Linux
 │   ├── windows/BACA-SAYA.txt # panduan di dalam zip host Windows
