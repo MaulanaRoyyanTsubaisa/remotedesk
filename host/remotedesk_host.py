@@ -732,6 +732,15 @@ class Host:
     def request_stop(self):
         self.stop_ev.set()
 
+    def reload_from_disk(self):
+        try:
+            cfg = json.loads(CONF_FILE.read_text())
+        except (OSError, ValueError) as ex:
+            log("Config tidak terbaca, reload dibatalkan:", ex)
+            return
+        log("Config berubah: tunnel disambungkan ulang")
+        self.reload_tunnel(cfg)
+
     def reload_tunnel(self, cfg):
         """Domain/token baru dari jendela info (mode biasa)."""
         for k in ("tunnel", "tunnel_hostname", "tunnel_token", "tunnel_name"):
@@ -782,6 +791,8 @@ class Host:
         if IS_WIN:
             plat.watch_stop_event(lambda: self.loop.call_soon_threadsafe(stop.set))
             plat.watch_desktop(lambda n: self.loop.call_soon_threadsafe(self.on_desktop_change, n))
+            if not plat.SERVICE_MODE:
+                plat.watch_reload_event(lambda: self.loop.call_soon_threadsafe(self.reload_from_disk))
         await stop.wait()
         log("Mematikan...")
         if self.tunnel_task:
@@ -1034,9 +1045,9 @@ class InfoSource:
         elif self.host and self.host.loop:
             self.host.loop.call_soon_threadsafe(self.host.reload_tunnel, cfg)
         elif getattr(self, "stop", None):
-            # host mode biasa jalan di proses lain: matikan lalu nyalakan lagi dengan config baru
-            if not restart_standalone_host():
-                return "Tersimpan, tapi host lama tidak mau berhenti. Matikan lalu buka lagi RemoteDesk-Host.exe."
+            # host mode biasa jalan di proses lain: minta dia membaca ulang config
+            if not plat.signal_reload_other():
+                return "Tersimpan. Host tidak sedang jalan: buka RemoteDesk-Host.exe untuk menyalakannya."
         else:
             return "Tersimpan. Nyalakan RemoteDesk-Host.exe supaya dipakai."
         return ("Tersimpan ✓ Menyambungkan ulang... lihat status di atas." if token else
@@ -1047,24 +1058,6 @@ class InfoSource:
             self.host.loop.call_soon_threadsafe(self.host.request_stop)
         else:
             plat.signal_stop_other()
-
-
-def restart_standalone_host():
-    """Dari jendela info terpisah (Windows, mode biasa): hentikan host yang jalan, lalu jalankan lagi."""
-    import subprocess
-    plat.signal_stop_other()
-    for _ in range(50):
-        free = plat.single_instance()
-        plat.release_instance()
-        if free:
-            break
-        time.sleep(0.2)
-    else:
-        return False
-    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
-    subprocess.Popen(cmd + ["--quiet"], creationflags=0x00000008 | 0x00000200 | 0x08000000,
-                     close_fds=True)   # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
-    return True
 
 
 def show_info(src, wait=True):
@@ -1234,7 +1227,7 @@ def main():
     ap.add_argument("--for-user", help=argparse.SUPPRESS)
     ap.add_argument("--info-dump", action="store_true", help=argparse.SUPPRESS)      # tes CI
     ap.add_argument("--info-selftest", action="store_true", help=argparse.SUPPRESS)  # tes CI: jendela bisa dibuka
-    ap.add_argument("--restart-host", action="store_true", help=argparse.SUPPRESS)   # tes CI: restart dari jendela
+    ap.add_argument("--reload-host", action="store_true", help=argparse.SUPPRESS)    # tes CI: reload dari jendela
     if IS_WIN:
         plat.attach_parent_console()
     args = ap.parse_args()
@@ -1273,12 +1266,14 @@ def main():
         if IS_WIN and plat.service_installed():
             import win_service
             win_service.signal_event(plat.EV_RELOAD)  # service memakai config baru
+        elif IS_WIN:
+            plat.signal_reload_other()   # host mode biasa yang sedang jalan memakai config baru
         return
     if args.show_config:
         print(json.dumps(cfg, indent=2))
         return
-    if IS_WIN and args.restart_host:
-        print("restart", restart_standalone_host())
+    if IS_WIN and args.reload_host:
+        print("reload", plat.signal_reload_other())
         return
     if args.info_dump or args.info_selftest:
         src = InfoSource(service=IS_WIN and plat.service_installed())
