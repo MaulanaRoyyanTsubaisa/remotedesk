@@ -6,7 +6,8 @@ Dipasang di PC RUMAH (yang mau di-remote).
 2. Klik dua kali RemoteDesk-Host.exe.
    - Kalau muncul "Windows protected your PC": klik "More info" -> "Run anyway".
    - Muncul tawaran "Pasang MODE PENUH?" -> pilih Yes, lalu Yes di jendela izin admin.
-   - Muncul kotak berisi PASSWORD dan alamat. Selesai.
+   - Muncul jendela RemoteDesk Host berisi PASSWORD dan ALAMAT, masing-masing ada tombol "Salin".
+     Status tunnel juga tampil di situ (hijau = tersambung). Selesai.
 3. Di PC kantor buka RemoteDesk.exe seperti biasa.
 
 MODE PENUH (service, seperti RustDesk / Parsec)
@@ -24,23 +25,45 @@ MODE PENUH (service, seperti RustDesk / Parsec)
 - Program disalin ke  C:\Program Files\RemoteDesk
 - Config & log     :  C:\ProgramData\RemoteDesk  (config.json, host.log, service.log)
 
-Lihat password lagi : klik dua kali RemoteDesk-Host.exe
+Lihat password/alamat lagi : klik dua kali RemoteDesk-Host.exe (jendela dengan tombol Salin)
 Copot mode penuh    : RemoteDesk-Host.exe --uninstall-service  (pengaturan Windows dikembalikan)
 
 Kalau memilih "No" (mode biasa, tanpa admin): host jalan setelah login saja, layar kunci/UAC/aplikasi
 admin tidak bisa di-remote. Config di %APPDATA%\RemoteDesk.
 
+Alamat internet
+---------------
+Tanpa domain: alamatnya acak https://xxxx.trycloudflare.com dan BERGANTI tiap host dinyalakan ulang.
+Lihat yang aktif sekarang di jendela RemoteDesk Host (tombol Salin / Buka). Klien RemoteDesk.exe
+menemukannya sendiri lewat "topic=" di RemoteDesk.ini (salin dari kolom Topik).
+
 Alamat tetap (domain sendiri, mis. remote.maulanaroyyantsubaisa.my.id)
 ----------------------------------------------------------------------
-Ambil token tunnel sekali, dari cmd di folder ini:
+Paling gampang lewat dashboard:
+  1. dash.cloudflare.com -> Zero Trust -> Networks -> Tunnels -> Create a tunnel -> Cloudflared,
+     beri nama "remotedesk".
+  2. Di halaman install, SALIN perintahnya (yang berisi eyJ...). Jangan dijalankan.
+  3. Lanjut ke Public Hostname: subdomain "remote", domain maulanaroyyantsubaisa.my.id,
+     Service = HTTP, URL = localhost:8765. Simpan.
+  4. Buka RemoteDesk-Host.exe -> bagian "Pakai domain sendiri": isi Domain
+     (remote.maulanaroyyantsubaisa.my.id) dan tempel perintah tadi di Token -> "Simpan & sambungkan".
+     Status berubah hijau "Tersambung" dalam beberapa detik.
+Cara lain lewat cmd di folder ini:
   cloudflared.exe tunnel login
-  cloudflared.exe tunnel create remotedesk                (sekali saja; lewati kalau sudah ada)
+  cloudflared.exe tunnel create remotedesk
   cloudflared.exe tunnel route dns remotedesk remote.maulanaroyyantsubaisa.my.id
   cloudflared.exe tunnel token remotedesk
-(atau dashboard Cloudflare Zero Trust -> Networks -> Tunnels -> remotedesk -> token)
-Lalu, dalam SATU perintah:
   RemoteDesk-Host.exe --set tunnel_token=<TOKEN> --set tunnel_hostname=remote.maulanaroyyantsubaisa.my.id
-Mode penuh langsung memakai config baru (tidak perlu restart apa pun).
+Lalu di RemoteDesk.ini (PC kantor) isi url=https://remote.maulanaroyyantsubaisa.my.id
+
+Kalau muncul halaman error Cloudflare
+-------------------------------------
+- Error 1033 / "Cloudflare Tunnel error": tunnel untuk alamat itu tidak jalan. Penyebab paling
+  sering: domain dibuka padahal token belum diisi (lihat status di jendela RemoteDesk Host), atau
+  alamat trycloudflare LAMA (sudah berganti; salin yang baru dari jendela).
+- Error 502 / Bad gateway: tunnel tersambung tapi Public Hostname belum diarahkan ke
+  HTTP localhost:8765 (langkah 3), atau host belum siap (tunggu beberapa detik).
+- Status merah di jendela: pesan di sebelahnya menjelaskan sebabnya (token salah, internet, dll.).
 
 Perintah lain (dari cmd / PowerShell)
 -------------------------------------

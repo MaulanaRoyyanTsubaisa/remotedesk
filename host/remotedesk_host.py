@@ -169,6 +169,8 @@ class Host:
         self.awake = plat.Awake()
         self.retry_delay = 1
         self.tunnel_url = None
+        self.tunnel_task = None
+        self.stop_ev = None
         self.cur_monitor = ""
         self.frames = 0
         self.fps_shown = 0
@@ -619,59 +621,80 @@ class Host:
         exe = plat.cloudflared_exe()
         if not exe:
             log("cloudflared tidak ada, akses internet dimatikan (hanya LAN)")
+            write_tunnel_status("error", msg="cloudflared.exe tidak ditemukan di folder RemoteDesk")
             return
         backoff = 2
+        mode, problem = tunnel_mode(self.cfg)
         name = self.cfg.get("tunnel_name")
-        token = self.cfg.get("tunnel_token")
-        hostname = self.cfg.get("tunnel_hostname")
-        named = bool((name or token) and hostname)
+        token = clean_token(self.cfg.get("tunnel_token"))
+        hostname = tunnel_host(self.cfg)
         extra = {"creationflags": 0x08000000} if IS_WIN else {}
+        env = None
+        if mode == "quick":
+            # quick tunnel gagal kalau ada ~/.cloudflared/config.yml (sisa `cloudflared tunnel login/create`):
+            # jalankan dengan folder home kosong milik RemoteDesk
+            home = CONF_DIR / "cloudflared-home"
+            home.mkdir(parents=True, exist_ok=True)
+            env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+        if problem:
+            log("Tunnel:", problem)
+        local = f"http://127.0.0.1:{self.cfg['port']}"
         while True:
-            if named and token:
-                # token dari `cloudflared tunnel token <nama>`: tidak perlu file kredensial
-                args = ["tunnel", "--no-autoupdate", "run", "--url",
-                        f"http://127.0.0.1:{self.cfg['port']}", "--token", token]
-            elif named:
-                # alamat tetap: https://<hostname>
-                args = ["tunnel", "--no-autoupdate", "run", "--url",
-                        f"http://127.0.0.1:{self.cfg['port']}", name]
+            if mode == "token":
+                # token dari `cloudflared tunnel token <nama>` / dashboard Zero Trust
+                args = ["tunnel", "--no-autoupdate", "run", "--url", local, "--token", token]
+            elif mode == "named":
+                args = ["tunnel", "--no-autoupdate", "run", "--url", local, name]
             else:
-                args = ["tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.cfg['port']}"]
+                args = ["tunnel", "--no-autoupdate", "--url", local]
+            write_tunnel_status("connecting", mode=mode, warn=problem)
             proc = await asyncio.create_subprocess_exec(
-                exe, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, **extra)
+                exe, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=env, **extra)
             started = time.monotonic()
             try:
-                await self._tunnel_lines(proc, named, hostname)
+                await self._tunnel_lines(proc, mode, hostname, problem)
             except asyncio.CancelledError:
                 if proc.returncode is None:
                     proc.kill()
                 raise
             await proc.wait()
             log("cloudflared berhenti, mulai ulang...")
+            self.tunnel_url = None
+            st = read_tunnel_status()
+            write_tunnel_status("error", mode=mode, warn=problem,
+                                msg=st.get("msg") or f"cloudflared berhenti (kode {proc.returncode})")
             backoff = 2 if time.monotonic() - started > 60 else min(backoff * 2, 60)
             await asyncio.sleep(backoff)
 
-    async def _tunnel_lines(self, proc, named, hostname):
-        announced = False
+    async def _tunnel_lines(self, proc, mode, hostname, problem):
+        url, last_err = None, ""
         async for raw in proc.stderr:
-            line = raw.decode(errors="replace")
-            if named:
-                if not announced and "Registered tunnel connection" in line:
-                    announced = True
-                    self.set_tunnel_url(f"https://{hostname}")
-                elif "ERR" in line:
-                    log("cloudflared:", line.strip()[-200:])
-                continue
-            mt = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-            if mt:
-                self.set_tunnel_url(mt.group(0))
+            line = raw.decode(errors="replace").strip()
+            if mode == "quick" and not url:
+                mt = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+                if mt:
+                    url = mt.group(0)
+            if "Registered tunnel connection" in line:
+                u = url if mode == "quick" else (f"https://{hostname}" if hostname else "")
+                write_tunnel_status("ok", mode=mode, url=u, warn=problem)
+                if u:
+                    self.set_tunnel_url(u)
+            elif " ERR " in f" {line} " or "error" in line.lower() or "failed" in line.lower():
+                last_err = explain_cloudflared(line)
+                log("cloudflared:", line[-200:])
+                if self.tunnel_url is None:
+                    write_tunnel_status("error" if "ERR" in line else "connecting", mode=mode, msg=last_err,
+                                        warn=problem)
 
     def set_tunnel_url(self, url):
         if url == self.tunnel_url:
             return
         self.tunnel_url = url
         log("Alamat internet:", url)
-        (CONF_DIR / "url.txt").write_text(url + "\n")
+        try:
+            (CONF_DIR / "url.txt").write_text(url + "\n")
+        except OSError:
+            pass
         asyncio.ensure_future(self.publish_url())
 
     async def publish_url(self):
@@ -689,6 +712,18 @@ class Host:
             except Exception as ex:
                 log("Gagal kirim ke ntfy:", ex)
             await asyncio.sleep(5)
+
+    def request_stop(self):
+        self.stop_ev.set()
+
+    def reload_tunnel(self, cfg):
+        """Domain/token baru dari jendela info (mode biasa)."""
+        for k in ("tunnel", "tunnel_hostname", "tunnel_token", "tunnel_name"):
+            self.cfg[k] = cfg.get(k, self.cfg.get(k))
+        if self.tunnel_task:
+            self.tunnel_task.cancel()
+        self.tunnel_url = None
+        self.tunnel_task = asyncio.ensure_future(self.run_tunnel()) if self.cfg.get("tunnel") else None
 
     async def fps_counter(self):
         while True:
@@ -719,9 +754,10 @@ class Host:
         log(f"Config   : {CONF_FILE}")
         log("=" * 60)
         tasks = [asyncio.ensure_future(self.fps_counter()), asyncio.ensure_future(self.clipboard_watch())]
+        self.tunnel_task = None
         if self.cfg.get("tunnel") and not self.args.no_tunnel:
-            tasks.append(asyncio.ensure_future(self.run_tunnel()))
-        stop = asyncio.Event()
+            self.tunnel_task = asyncio.ensure_future(self.run_tunnel())
+        self.stop_ev = stop = asyncio.Event()
         for s in (signal.SIGINT, signal.SIGTERM):
             try:
                 self.loop.add_signal_handler(s, stop.set)
@@ -732,6 +768,9 @@ class Host:
             plat.watch_desktop(lambda n: self.loop.call_soon_threadsafe(self.on_desktop_change, n))
         await stop.wait()
         log("Mematikan...")
+        if self.tunnel_task:
+            self.tunnel_task.cancel()
+            write_tunnel_status("off")
         for t in tasks:
             t.cancel()
         for c in list(self.clients):
@@ -779,6 +818,13 @@ def save_pref(key, value):
 TEXT_KEYS = {"password", "monitor", "tunnel_name", "tunnel_hostname", "tunnel_token", "ntfy_topic"}
 
 
+def normalize_tunnel(cfg):
+    if cfg.get("tunnel_token"):
+        cfg["tunnel_token"] = clean_token(cfg["tunnel_token"])
+    if cfg.get("tunnel_hostname"):
+        cfg["tunnel_hostname"] = tunnel_host(cfg)
+
+
 def parse_value(v, key=""):
     if key in TEXT_KEYS:
         return v   # password "001234" tetap teks
@@ -799,8 +845,95 @@ def setup_logging(console, name="host.log"):
     sys.stdout = sys.stderr = f
 
 
+def tunnel_host(cfg):
+    """tunnel_hostname tanpa https:// dan / di belakang (orang sering menempel URL lengkap)."""
+    h = str(cfg.get("tunnel_hostname") or "").strip()
+    h = re.sub(r"^[a-z]+://", "", h, flags=re.I)
+    return h.split("/")[0].strip()
+
+
+def clean_token(t):
+    """Token Cloudflare (eyJ...). Dashboard sering memberi perintah utuh
+    (`cloudflared service install eyJ...`): ambil token-nya saja."""
+    t = str(t or "").strip()
+    m = re.search(r"eyJ[A-Za-z0-9_\-+/=]{20,}", t)
+    return m.group(0) if m else t
+
+
+def token_ok(t):
+    import base64
+    try:
+        d = json.loads(base64.b64decode(t + "=" * (-len(t) % 4)))
+        return bool(d.get("t") and d.get("s"))
+    except Exception:
+        return False
+
+
+def tunnel_mode(cfg):
+    """('token'|'named'|'quick', peringatan atau '')."""
+    token, name, host = cfg.get("tunnel_token"), cfg.get("tunnel_name"), tunnel_host(cfg)
+    if token:
+        if not token_ok(token):
+            return "token", "tunnel_token tidak valid (salin ulang token dari Cloudflare)"
+        if not host:
+            return "token", "tunnel_hostname kosong: isi domainnya supaya alamatnya tampil"
+        return "token", ""
+    if name and host:
+        return "named", ("tunnel_name butuh file kredensial di folder pengguna; di mode penuh pakai "
+                         "tunnel_token" if IS_WIN else "")
+    if host:
+        return "quick", (f"Domain {host} belum aktif: tunnel_token belum diisi. "
+                         "Sementara dipakai alamat trycloudflare acak.")
+    return "quick", ""
+
+
+ERR_HINTS = (
+    ("not valid", "Token tunnel tidak valid: salin ulang dari Cloudflare"),
+    ("Unauthorized", "Token tunnel ditolak Cloudflare (tunnel dihapus atau token salah)"),
+    ("failed to request quick Tunnel", "Gagal minta alamat trycloudflare (internet PC rumah / Cloudflare sibuk)"),
+    ("Cannot determine default origin certificate", "tunnel_name butuh cert.pem; pakai tunnel_token saja"),
+    ("credentials file", "File kredensial tunnel tidak ketemu; pakai tunnel_token saja"),
+    ("dial tcp", "Tidak bisa menghubungi Cloudflare (internet / firewall PC rumah)"),
+    ("lookup", "DNS gagal: PC rumah tidak bisa menghubungi Cloudflare"),
+)
+
+
+def explain_cloudflared(line):
+    for key, txt in ERR_HINTS:
+        if key.lower() in line.lower():
+            return txt
+    return line[-160:]
+
+
+def write_tunnel_status(state, **kw):
+    """Status tunnel untuk jendela info (dibaca proses lain, mis. klik dua kali saat mode penuh)."""
+    d = {"state": state, "time": time.time(), **{k: v for k, v in kw.items() if v}}
+    try:
+        tmp = CONF_DIR / "tunnel.json.tmp"
+        tmp.write_text(json.dumps(d))
+        os.replace(tmp, CONF_DIR / "tunnel.json")
+    except OSError:
+        pass
+
+
+def read_tunnel_status():
+    try:
+        return json.loads((CONF_DIR / "tunnel.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def address(cfg):
-    return f"https://{cfg['tunnel_hostname']}" if cfg.get("tunnel_hostname") else f"topik ntfy: {cfg['ntfy_topic']}"
+    """Alamat internet yang benar-benar aktif sekarang (atau keterangan kenapa belum ada)."""
+    if not cfg.get("tunnel"):
+        return "(tunnel dimatikan, hanya LAN)"
+    st = read_tunnel_status()
+    if st.get("state") == "ok" and st.get("url"):
+        return st["url"]
+    mode, _ = tunnel_mode(cfg)
+    if mode != "quick" and tunnel_host(cfg):
+        return f"https://{tunnel_host(cfg)}"
+    return "(sedang menghubungkan...)"
 
 
 def info_text(cfg):
@@ -808,20 +941,115 @@ def info_text(cfg):
             f"LAN      : http://{lan_ip()}:{cfg['port']}\n\nConfig & log: {CONF_DIR}")
 
 
-def win_welcome(cfg, first_run, quiet):
-    """Kotak pesan di Windows (exe tanpa konsol tidak punya tempat lain untuk bicara)."""
+def use_conf_dir(d):
+    global CONF_DIR, CONF_FILE
+    CONF_DIR, CONF_FILE = d, d / "config.json"
+
+
+class InfoSource:
+    """Data untuk jendela info (info_window.py). host=None: proses ini hanya penampil
+    (mode penuh, atau host mode biasa yang sudah jalan di proses lain)."""
+
+    def __init__(self, service=False, host=None, can_stop=False):
+        self.service, self.host = service, host
+        if can_stop:
+            self.stop = self._stop
+
+    def cfg(self):
+        try:
+            return json.loads(CONF_FILE.read_text())
+        except (OSError, ValueError):
+            return dict(self.host.cfg) if self.host else {}
+
+    def title(self):
+        if self.service:
+            import win_service
+            st = win_service.service_state()
+            return "RemoteDesk Host — mode penuh: " + {4: "AKTIF", 1: "MATI", 2: "sedang mulai",
+                                                      3: "sedang berhenti"}.get(st, "?")
+        return "RemoteDesk Host — mode biasa: aktif"
+
+    def info(self):
+        cfg = self.cfg()
+        st = read_tunnel_status()
+        state, msg = st.get("state", "connecting"), st.get("msg", "")
+        if not cfg.get("tunnel", True):
+            state, msg = "off", "Tunnel dimatikan di config (hanya LAN)"
+        elif self.service:
+            import win_service
+            if win_service.service_state() != 4:
+                state, msg = "off", "Service tidak jalan"
+        if st.get("warn") and state != "off":
+            msg = (msg + "  |  " if msg else "") + st["warn"]
+        elif not st and cfg.get("tunnel", True):
+            msg = tunnel_mode(cfg)[1]
+        return {
+            "password": str(cfg.get("password", "")),
+            "url": address(cfg) if state != "off" else "(tidak aktif)",
+            "tunnel_state": state, "tunnel_msg": msg,
+            "lan": f"http://{lan_ip()}:{cfg.get('port', 8765)}",
+            "topic": str(cfg.get("ntfy_topic", "")),
+            "hostname": tunnel_host(cfg), "token": str(cfg.get("tunnel_token") or ""),
+        }
+
+    def save_domain(self, host, token):
+        token = clean_token(token)
+        host = tunnel_host({"tunnel_hostname": host})
+        if token and not token_ok(token):
+            return "Token tidak valid. Salin ulang dari Cloudflare (yang diawali eyJ...)."
+        if bool(host) != bool(token):
+            return "Isi dua-duanya (domain dan token), atau kosongkan dua-duanya untuk alamat trycloudflare."
+        cfg = self.cfg()
+        cfg.update(tunnel=True, tunnel_hostname=host, tunnel_token=token)
+        save_config(cfg)
+        write_tunnel_status("connecting", mode="token" if token else "quick")
+        if self.service:
+            import win_service
+            win_service.signal_event(plat.EV_RELOAD)
+        elif self.host and self.host.loop:
+            self.host.loop.call_soon_threadsafe(self.host.reload_tunnel, cfg)
+        else:
+            return "Tersimpan. Buka ulang RemoteDesk-Host.exe supaya dipakai."
+        return ("Tersimpan ✓ Menyambungkan ulang... lihat status di atas." if token else
+                "Tersimpan ✓ Kembali ke alamat trycloudflare acak.")
+
+    def _stop(self):
+        if self.host and self.host.loop:
+            self.host.loop.call_soon_threadsafe(self.host.request_stop)
+        else:
+            plat.signal_stop_other()
+
+
+def show_info(src, wait=True):
+    """Jendela info dengan tombol Salin; kalau tkinter tidak ada, kotak pesan biasa."""
+    def run():
+        try:
+            import info_window
+            info_window.show(src)
+        except Exception as ex:
+            log("Jendela info gagal:", ex)
+            i = src.info()
+            plat.message_box(f"{src.title()}\n\nPassword : {i['password']}\nAlamat   : {i['url']}\n"
+                             f"LAN      : {i['lan']}\n\n(Ctrl+C di kotak ini menyalin semua teks)")
+    if wait:
+        run()
+    else:
+        import threading
+        threading.Thread(target=run, daemon=True).start()
+
+
+def win_welcome(host, first_run, quiet):
+    """Exe Windows tanpa konsol: tanya autostart, lalu tampilkan jendela info."""
     if quiet:
         return
     import threading
 
     def run():
-        text = ("RemoteDesk Host aktif di PC ini (mode biasa).\n\n" + info_text(cfg) +
-                "\n\nUntuk mematikan: buka RemoteDesk-Host.exe lagi.")
         if first_run or not plat.autostart_enabled():
-            r = plat.message_box(text + "\n\nJalankan otomatis setiap kali login ke Windows?", flags=0x24)
+            r = plat.message_box("RemoteDesk Host aktif (mode biasa).\n\n"
+                                 "Jalankan otomatis setiap kali login ke Windows?", flags=0x24)
             plat.set_autostart(r == 6)
-        else:
-            plat.message_box(text)
+        show_info(InfoSource(host=host, can_stop=True))
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -879,6 +1107,7 @@ class TunnelRunner:
                     pass
         if self.thread:
             self.thread.join(5)
+        write_tunnel_status("off")
 
 
 def win_user():
@@ -924,9 +1153,8 @@ def win_install(args):
             time.sleep(0.5)
         msg = "Mode penuh terpasang ✔\n\n" + "\n".join("• " + x for x in steps)
         if cfg:
-            msg += ("\n\nPassword : " + cfg.get("password", "?") + "\nAlamat   : " + address(cfg) +
-                    f"\n\nConfig & log: {win_service.DATA_DIR}\nBuka RemoteDesk-Host.exe kapan saja untuk melihat"
-                    " password ini lagi.")
+            msg += (f"\n\nConfig & log: {win_service.DATA_DIR}\nPassword & alamat (dengan tombol Salin) muncul"
+                    " setelah ini, dan setiap kali RemoteDesk-Host.exe dibuka.")
         print(msg)
         if not args.quiet:
             plat.message_box(msg)
@@ -957,6 +1185,8 @@ def main():
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--from-conf", help=argparse.SUPPRESS)
     ap.add_argument("--for-user", help=argparse.SUPPRESS)
+    ap.add_argument("--info-dump", action="store_true", help=argparse.SUPPRESS)      # tes CI
+    ap.add_argument("--info-selftest", action="store_true", help=argparse.SUPPRESS)  # tes CI: jendela bisa dibuka
     if IS_WIN:
         plat.attach_parent_console()
     args = ap.parse_args()
@@ -989,6 +1219,7 @@ def main():
         for kv in args.set:
             k, _, v = kv.partition("=")
             cfg[k.strip()] = parse_value(v.strip(), k.strip())
+        normalize_tunnel(cfg)
         save_config(cfg)
         print(f"Config disimpan: {CONF_FILE}")
         if IS_WIN and plat.service_installed():
@@ -997,6 +1228,16 @@ def main():
         return
     if args.show_config:
         print(json.dumps(cfg, indent=2))
+        return
+    if args.info_dump or args.info_selftest:
+        src = InfoSource(service=IS_WIN and plat.service_installed())
+        if args.info_selftest:
+            import info_window
+            w = info_window.InfoWindow(src)
+            w.root.after(2500, w.root.destroy)
+            w.run()
+        i = src.info()
+        print(json.dumps({**i, "title": src.title(), "password": bool(i["password"]), "token": bool(i["token"])}))
         return
     if args.list_monitors:
         print(json.dumps(list_monitors(), indent=2))
@@ -1008,14 +1249,9 @@ def main():
             return
         if plat.service_installed():
             # mode penuh sudah jalan sebagai service: klik dua kali = lihat password & alamat
-            import win_service
-            st = win_service.service_state()
-            state = {4: "AKTIF", 1: "MATI", 2: "sedang mulai", 3: "sedang berhenti"}.get(st, "?")
-            msg = (f"RemoteDesk Host mode penuh: {state}\n\n" + info_text(cfg) +
-                   "\n\nCopot mode penuh: RemoteDesk-Host.exe --uninstall-service")
-            print(msg)
+            print(info_text(cfg))
             if not args.quiet and not args.stop:
-                plat.message_box(msg, flags=0x40 if st == 4 else 0x30)
+                show_info(InfoSource(service=True))
             return
         if args.stop:
             plat.signal_stop_other()
@@ -1023,9 +1259,7 @@ def main():
         if not plat.single_instance():
             if args.quiet or args.console:
                 return
-            if plat.message_box("RemoteDesk Host sudah berjalan di PC ini.\n\nMatikan sekarang?",
-                                flags=0x24) == 6:
-                plat.signal_stop_other()
+            show_info(InfoSource(can_stop=True))   # host sudah jalan: tampilkan info + tombol Matikan
             return
         if not (args.quiet or args.console) and (first_run or not plat.autostart_enabled()):
             if plat.message_box(FULL_MODE_TEXT, flags=0x24) == 6:
@@ -1033,10 +1267,16 @@ def main():
                 args.install_service = True
                 code = win_install(args)
                 if code == 0:
+                    if plat.service_installed():
+                        use_conf_dir(plat.config_dir())   # config sekarang di ProgramData
+                        show_info(InfoSource(service=True))
                     return
                 plat.single_instance()
         setup_logging(args.console)
-        win_welcome(cfg, first_run, args.quiet or args.console)
+        host = Host(cfg, args)
+        win_welcome(host, first_run, args.quiet or args.console)
+        asyncio.run(host.main())
+        return
     asyncio.run(Host(cfg, args).main())
 
 

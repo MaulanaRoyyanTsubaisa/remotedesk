@@ -50,10 +50,11 @@ jobs:
           pyinstaller --noconfirm --onefile --noconsole --name RemoteDesk-Host `
             --icon client-windows/src/icon.ico `
             --paths host --add-data "host/web;web" `
-            --hidden-import plat_windows --hidden-import win_service --hidden-import pyaudiowpatch `
+            --hidden-import plat_windows --hidden-import win_service --hidden-import info_window `
+            --hidden-import pyaudiowpatch `
             --exclude-module plat_linux --exclude-module media --exclude-module portal `
             --exclude-module input_linux --exclude-module gi --exclude-module evdev `
-            --exclude-module tkinter --exclude-module numpy `
+            --exclude-module numpy `
             host/remotedesk_host.py
           $out = "RemoteDesk-Host"
           New-Item -ItemType Directory -Force $out | Out-Null
@@ -97,6 +98,40 @@ jobs:
           "::notice title=clipboard+cursor::clipboard='$clip' cursor=$($pos.X),$($pos.Y) (harap ~767,383)"
           exit $rc
 
+      - name: Info window + tunnel test (trycloudflare, mode biasa)
+        id: tunnel
+        continue-on-error: true
+        run: |
+          $exe = "RemoteDesk-Host/RemoteDesk-Host.exe"
+          Start-Process $exe -ArgumentList "--info-selftest" -RedirectStandardOutput info.json -Wait
+          "::notice title=info-window::$(Get-Content info.json -Raw)"
+          if (-not (Get-Content info.json -Raw)) { "::error title=info-window::jendela info gagal"; exit 1 }
+          Start-Process $exe -ArgumentList "--set","tunnel=true" -Wait
+          $p = Start-Process $exe -ArgumentList "--quiet" -PassThru
+          $st = $null
+          for ($i = 0; $i -lt 60; $i++) {
+            try { $st = Get-Content "$env:APPDATA/RemoteDesk/tunnel.json" -Raw | ConvertFrom-Json } catch {}
+            if ($st.state -eq "ok") { break }
+            Start-Sleep 1
+          }
+          "::notice title=tunnel-status::$($st | ConvertTo-Json -Compress)"
+          Start-Process $exe -ArgumentList "--info-dump" -RedirectStandardOutput dump.json -Wait
+          "::notice title=info-dump::$(Get-Content dump.json -Raw)"
+          $cfg = Get-Content "$env:APPDATA/RemoteDesk/config.json" -Raw | ConvertFrom-Json
+          $rc = 1
+          if ($st.state -eq "ok") {
+            for ($t = 0; $t -lt 6 -and $rc -ne 0; $t++) {   # DNS trycloudflare baru butuh beberapa detik
+              Start-Sleep 5
+              python tests/smoke_client.py $st.url $cfg.password --seconds 6 > tsmoke.json
+              $rc = $LASTEXITCODE
+            }
+            "::notice title=tunnel-smoke::rc=$rc $((Get-Content tsmoke.json -Raw) -replace "`r?`n", ' ')"
+          }
+          & $exe --stop
+          Start-Sleep 3
+          if (-not $p.HasExited) { Stop-Process $p -Force }
+          exit $rc
+
       - name: Service mode test (lock screen)
         id: service
         continue-on-error: true
@@ -112,6 +147,26 @@ jobs:
           python tests/smoke_client.py http://127.0.0.1:8765 $cfg.password --seconds 14 --lock-after 4 --sas > svc.json
           $rc = $LASTEXITCODE
           "::notice title=service-smoke::rc=$rc $((Get-Content svc.json -Raw) -replace "`r?`n", ' ')"
+          # tunnel dijalankan service (SYSTEM): alamat dari internet harus bisa dipakai
+          $st = $null
+          for ($i = 0; $i -lt 60; $i++) {
+            try { $st = Get-Content "$env:ProgramData/RemoteDesk/tunnel.json" -Raw | ConvertFrom-Json } catch {}
+            if ($st.state -eq "ok") { break }
+            Start-Sleep 1
+          }
+          "::notice title=service-tunnel::$($st | ConvertTo-Json -Compress)"
+          Start-Process $exe -ArgumentList "--info-dump" -RedirectStandardOutput sdump.json -Wait
+          "::notice title=service-info-dump::$(Get-Content sdump.json -Raw)"
+          $trc = 1
+          if ($st.state -eq "ok") {
+            for ($t = 0; $t -lt 6 -and $trc -ne 0; $t++) {
+              Start-Sleep 5
+              python tests/smoke_client.py $st.url $cfg.password --seconds 6 > stsmoke.json
+              $trc = $LASTEXITCODE
+            }
+            "::notice title=service-tunnel-smoke::rc=$trc $((Get-Content stsmoke.json -Raw) -replace "`r?`n", ' ')"
+          }
+          if ($rc -eq 0) { $rc = $trc }
           "::notice title=service.log::$((Get-Content "$env:ProgramData/RemoteDesk/service.log" -Tail 25) -join ' || ')"
           "::notice title=worker-log::$((Get-Content "$env:ProgramData/RemoteDesk/host.log" -Tail 40) -join ' || ')"
           $u = Start-Process $exe -ArgumentList "--uninstall-service","--quiet" -Wait -PassThru
@@ -122,7 +177,7 @@ jobs:
           exit 0
 
       - name: Fail if smoke failed
-        if: steps.smoke.outcome != 'success' || steps.service.outcome != 'success'
+        if: steps.smoke.outcome != 'success' || steps.tunnel.outcome != 'success' || steps.service.outcome != 'success'
         run: exit 1
 
       - uses: actions/upload-artifact@v4
