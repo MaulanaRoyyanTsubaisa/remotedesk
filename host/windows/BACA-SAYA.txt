@@ -18,9 +18,9 @@ MODE PENUH (service, seperti RustDesk / Parsec)
 - Klien punya tombol Ctrl+Alt+Del (atau Ctrl+Alt+Shift+End) dan Kunci PC (Ctrl+Alt+Shift+L).
 - Pengaturan Windows yang diubah otomatis:
     * Windows Update tidak restart sendiri selama ada yang login; jam aktif 06.00-23.00
-    * Sleep & hibernate mati saat dicolok listrik
+    * Sleep & hibernate mati saat dicolok listrik (nilai lama dikembalikan saat copot)
     * Ctrl+Alt+Del dari software diizinkan (khusus service)
-    * Firewall: port 8765 dibuka untuk jaringan rumah (Private) saja
+    * Firewall: port 8765 dibuka untuk jaringan Private dan Domain (bukan Public/Wi-Fi umum)
 - Program disalin ke  C:\Program Files\RemoteDesk
 - Config & log     :  C:\ProgramData\RemoteDesk  (config.json, host.log, service.log)
 
@@ -34,6 +34,8 @@ Alamat tetap (domain sendiri, mis. remote.maulanaroyyantsubaisa.my.id)
 ----------------------------------------------------------------------
 Ambil token tunnel sekali, dari cmd di folder ini:
   cloudflared.exe tunnel login
+  cloudflared.exe tunnel create remotedesk                (sekali saja; lewati kalau sudah ada)
+  cloudflared.exe tunnel route dns remotedesk remote.maulanaroyyantsubaisa.my.id
   cloudflared.exe tunnel token remotedesk
 (atau dashboard Cloudflare Zero Trust -> Networks -> Tunnels -> remotedesk -> token)
 Lalu, dalam SATU perintah:

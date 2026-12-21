@@ -10,7 +10,9 @@
 Worker minta Ctrl+Alt+Del / kunci layar ke service lewat event bernama (hanya SYSTEM yang boleh).
 """
 import ctypes
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -181,6 +183,61 @@ def _reg_del(path, name):
 POL_SYSTEM = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
 POL_WU = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
 POL_AU = POL_WU + r"\AU"
+# nilai yang diubah installer; nilai aslinya disimpan dulu lalu dikembalikan saat uninstall
+POLICIES = ((POL_SYSTEM, "SoftwareSASGeneration", 1), (POL_AU, "NoAutoRebootWithLoggedOnUsers", 1),
+            (POL_WU, "SetActiveHours", 1), (POL_WU, "ActiveHoursStart", 6), (POL_WU, "ActiveHoursEnd", 23))
+POWER = ("STANDBYIDLE", "HIBERNATEIDLE")
+STATE_FILE = DATA_DIR / "install-state.json"
+
+
+def _reg_get(path, name):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            v, t = winreg.QueryValueEx(k, name)
+            return v if t == winreg.REG_DWORD else None
+    except OSError:
+        return None
+
+
+def _power_ac(alias):
+    """Timeout AC (detik) di skema daya aktif; baris AC adalah angka hex kedua dari akhir."""
+    out = _run(["powercfg", "/q", "SCHEME_CURRENT", "SUB_SLEEP", alias]).stdout
+    vals = re.findall(r"0x([0-9a-fA-F]{8})\b", out)
+    return int(vals[-2], 16) if len(vals) >= 2 else None
+
+
+def _snapshot():
+    """Simpan nilai asli sekali saja (upgrade/pasang ulang tidak menimpanya)."""
+    if STATE_FILE.is_file():
+        return
+    state = {"policies": [[p, n, _reg_get(p, n)] for p, n, _ in POLICIES],
+             "power": {a: _power_ac(a) for a in POWER}}
+    STATE_FILE.write_text(json.dumps(state, indent=2))
+
+
+def _restore():
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return False
+    known = {(p, n) for p, n, _ in POLICIES}
+    for p, n, v in state.get("policies", []):
+        if (p, n) not in known:
+            continue
+        if isinstance(v, int):
+            _reg_set(p, n, v)
+        else:
+            _reg_del(p, n)
+    changed = False
+    for a, v in (state.get("power") or {}).items():
+        if a in POWER and isinstance(v, int):
+            _run(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_SLEEP", a, str(v)])
+            changed = True
+    if changed:
+        _run(["powercfg", "/setactive", "SCHEME_CURRENT"])
+    STATE_FILE.unlink(missing_ok=True)
+    return True
 
 
 def install(user_conf=None, for_user=None, port=8765):
@@ -231,15 +288,11 @@ def install(user_conf=None, for_user=None, port=8765):
         grants.append(f"{for_user}:(OI)(CI)M")
     _run(["icacls", str(DATA_DIR), "/inheritance:r", "/grant:r", *grants])
 
-    # 3. Ctrl+Alt+Del dari service diizinkan
-    _reg_set(POL_SYSTEM, "SoftwareSASGeneration", 1)
+    # 3-4. Ctrl+Alt+Del dari service diizinkan; jangan restart sendiri / sleep
+    _snapshot()
+    for p, n, v in POLICIES:
+        _reg_set(p, n, v)
     done.append("Ctrl+Alt+Del jarak jauh diizinkan")
-
-    # 4. jangan restart sendiri / sleep
-    _reg_set(POL_AU, "NoAutoRebootWithLoggedOnUsers", 1)
-    _reg_set(POL_WU, "SetActiveHours", 1)
-    _reg_set(POL_WU, "ActiveHoursStart", 6)
-    _reg_set(POL_WU, "ActiveHoursEnd", 23)
     for k in ("standby-timeout-ac", "hibernate-timeout-ac"):
         _run(["powercfg", "/change", k, "0"])
     done.append("Windows Update tidak restart otomatis saat ada yang login (jam aktif 06.00-23.00)")
@@ -276,10 +329,7 @@ def uninstall(user_conf=None):
         _wait_state({1, None})
         _run(["sc.exe", "delete", SERVICE_NAME])
     _run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FW_RULE}"])
-    _reg_del(POL_SYSTEM, "SoftwareSASGeneration")
-    _reg_del(POL_AU, "NoAutoRebootWithLoggedOnUsers")
-    for n in ("SetActiveHours", "ActiveHoursStart", "ActiveHoursEnd"):
-        _reg_del(POL_WU, n)
+    _restore()   # kebijakan Windows Update, Ctrl+Alt+Del, dan timeout sleep kembali seperti semula
     # config dikembalikan ke mode biasa supaya password tetap sama
     cfg = DATA_DIR / "config.json"
     if user_conf and cfg.is_file():
@@ -404,8 +454,12 @@ def named_event(name, sddl):
     sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
     kernel32.CreateEventW.argtypes = (ctypes.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR)
     h = kernel32.CreateEventW(ctypes.byref(sa), False, False, name)  # auto-reset
-    if not h:
-        raise ctypes.WinError(ctypes.get_last_error())
+    err = ctypes.get_last_error()
+    kernel32.LocalFree(sd)
+    if not h or err == 183:  # ERROR_ALREADY_EXISTS: dibuat proses lain, ACL-nya bukan milik kita
+        if h:
+            kernel32.CloseHandle(h)
+        raise OSError(err, f"event {name} sudah dibuat proses lain, ditolak")
     return h
 
 
@@ -566,7 +620,8 @@ class Supervisor:
         prof = user_profile(sid) if user else None
         home = prof or os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"))
         h, pid = spawn_in_session(sid, self_cmd("--worker"), {
-            "REMOTEDESK_CONF": str(DATA_DIR), "REMOTEDESK_HOME": home, "REMOTEDESK_USER": user or ""})
+            "REMOTEDESK_CONF": str(DATA_DIR), "REMOTEDESK_HOME": home, "REMOTEDESK_USER": user or "",
+            "REMOTEDESK_SUPERVISOR_PID": str(os.getpid())})
         self.worker = (h, sid, user)
         self.started = time.monotonic()
         log(f"Worker jalan di session {sid} (pengguna: {user or 'belum login'}, pid {pid})")

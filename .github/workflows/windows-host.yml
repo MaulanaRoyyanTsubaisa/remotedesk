@@ -116,7 +116,10 @@ jobs:
           "::notice title=worker-log::$((Get-Content "$env:ProgramData/RemoteDesk/host.log" -Tail 40) -join ' || ')"
           $u = Start-Process $exe -ArgumentList "--uninstall-service","--quiet" -Wait -PassThru
           "::notice title=uninstall::exit=$($u.ExitCode) $((sc.exe query RemoteDeskHost) -join ' ')"
-          exit $rc
+          if ($rc -ne 0) { exit $rc }
+          if ($u.ExitCode -ne 0) { "::error title=uninstall::exit $($u.ExitCode)"; exit 1 }
+          if (Get-Service RemoteDeskHost -ErrorAction SilentlyContinue) { "::error title=uninstall::service masih ada"; exit 1 }
+          exit 0
 
       - name: Fail if smoke failed
         if: steps.smoke.outcome != 'success' || steps.service.outcome != 'success'
@@ -131,4 +134,5 @@ jobs:
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" RemoteDesk-Host-windows.zip --clobber
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$env:RELEASE_TAG" RemoteDesk-Host-windows.zip --clobber

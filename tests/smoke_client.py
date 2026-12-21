@@ -101,6 +101,12 @@ async def run(url, pw, seconds, need_audio, clip_text, lock_after=0, sas=False):
             rep["kbps"] = round(rep["bytes"] * 8 / 1000 / seconds)
     ok = (rep["auth"] and rep["hello"] and rep["frames"] > 0 and rep["keyframes"] > 0
           and rep["first_key_has_sps"] and rep["pong"] and (rep["audio_packets"] > 0 or not need_audio))
+    ok = ok and rep.get("index_status") == 200
+    if lock_after:
+        # setelah dikunci: harus pindah ke desktop Winlogon dan gambar tetap mengalir
+        rep["lock_sent"] = locked_at is not None
+        ok = ok and locked_at is not None and rep["frames_after_lock"] > 0 \
+            and any(d.startswith("Winlogon:") for d in rep["desks"])
     rep["ok"] = bool(ok)
     print(json.dumps(rep, indent=2))
     return ok
