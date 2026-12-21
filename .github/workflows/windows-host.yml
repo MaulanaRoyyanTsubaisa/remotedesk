@@ -204,9 +204,15 @@ jobs:
           name: RemoteDesk-Host-windows
           path: RemoteDesk-Host-windows.zip
 
+      # exe saja (~14 MB): untuk update cepat, ffmpeg & cloudflared tidak berubah antar versi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RemoteDesk-Host-exe
+          path: dist/RemoteDesk-Host.exe
+
       - name: Attach to release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$env:RELEASE_TAG" RemoteDesk-Host-windows.zip --clobber
+        run: gh release upload "$env:RELEASE_TAG" RemoteDesk-Host-windows.zip dist/RemoteDesk-Host.exe --clobber
