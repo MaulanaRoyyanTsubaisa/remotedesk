@@ -538,7 +538,8 @@ def _ff_probe(cmd, timeout=12):
 # =====================================================================
 _ff_filters = None
 _chain_cache = {}   # (adapter, output, w, h, fps, desktop) -> index kandidat yang berhasil
-_chain_bad = {}     # kunci yang sama -> index kandidat yang lolos uji tapi tidak mengirim frame sungguhan
+_chain_bad = {}     # kunci yang sama -> {index: waktu}: lolos uji tapi tidak mengirim frame sungguhan
+BAD_TTL = 600       # detik: setelah itu kandidat yang dicoret boleh dicoba lagi
 
 
 def ff_filters():
@@ -634,7 +635,8 @@ class FFVideo:
         if key in _chain_cache:
             return (_chain_cache[key],) + cands[_chain_cache[key]]
         mon = dict(self.mon, fps=self.fps)
-        bad = _chain_bad.get(key, set())
+        now = time.monotonic()
+        bad = {i for i, t in _chain_bad.get(key, {}).items() if now - t < BAD_TTL}
         for i, (enc, chain, mode) in enumerate(cands):
             if i in bad:
                 continue
@@ -694,18 +696,14 @@ class FFVideo:
             return
         log(f"Video {self.kind}: 5 detik tanpa frame, ganti encoder. ffmpeg: "
             + (" | ".join(list(self.err_tail)[-3:]) or "tanpa pesan"))
-        _chain_bad.setdefault(self.key, set()).add(self.idx)
+        _chain_bad.setdefault(self.key, {})[self.idx] = time.monotonic()
         _chain_cache.pop(self.key, None)
         self.proc = None
         try:
             proc.kill()
         except Exception:
             pass
-        try:
-            self._start()
-        except Exception as ex:
-            if not self.stopped:
-                self.on_error(str(ex))
+        self._start_bg()   # sama seperti start awal: on_ready (nama encoder baru ke klien) & bersih-bersih kalau dibatalkan
 
     def _read_err(self, proc):
         for ln in proc.stderr:
@@ -765,6 +763,8 @@ class FFVideo:
                 au = b"".join(nals)
                 if key and 7 not in types:
                     au = sps_pps + au
+                if self.proc is not proc:
+                    return  # proses lama yang sudah diganti watchdog: framenya dibuang
                 if au:
                     if self.nframes == 0 or (key and self.nkeys < 2):
                         log(f"Video {self.kind}: frame {self.nframes} key={key} {len(au)} byte NAL={sorted(types)} "
