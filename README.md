@@ -17,6 +17,7 @@
 <p align="center">
   <a href="#-mulai-cepat">Mulai cepat</a> ·
   <a href="#-fitur">Fitur</a> ·
+  <a href="#%EF%B8%8F-mode-penuh-windows">Mode penuh</a> ·
   <a href="#-cara-kerja">Cara kerja</a> ·
   <a href="#%EF%B8%8F-shortcut">Shortcut</a> ·
   <a href="#-pengaturan-host">Pengaturan</a> ·
@@ -32,7 +33,7 @@
 <td width="50%" valign="top">
 
 ### ⚡ Cepat & ringan
-- Capture, scaling, dan encode **H.264 di GPU** (VA-API · NVENC · fallback x264)
+- Capture, scaling, dan encode **H.264 di GPU** (AMF · NVENC · QSV · VA-API · fallback x264)
 - Tanpa B-frame, buffer 1 frame, frame lama **dibuang**, tidak pernah menumpuk
 - Decode di klien **~5 ms** (WebCodecs, hardware)
 - Host cuma **~14% satu core CPU** dan ~120 MB RAM
@@ -82,6 +83,17 @@
 - Login wajib pakai password; salah 8× → IP diblokir 5 menit
 - Akses file hanya setelah login dan **hanya di folder home**
 - Saat ada yang terhubung, PC rumah tidak tidur dan layar tidak mati
+
+</td>
+</tr>
+<tr>
+<td colspan="2" valign="top">
+
+### 🛡️ Kontrol penuh (host Windows, mode penuh)
+- Jalan sebagai **service SYSTEM** sejak PC menyala: bisa login Windows dari jauh setelah restart
+- **Layar kunci** tetap terlihat dan PIN/password bisa diketik; tombol **🔒 Kunci** dan **Ctrl+Alt+Del** di klien
+- Jendela **UAC** dan aplikasi **Run as administrator** bisa diklik, tanpa batasan
+- Windows Update **tidak restart sendiri** selama ada yang login, PC tidak sleep
 
 </td>
 </tr>
@@ -159,6 +171,30 @@ journalctl --user -u remotedesk -f                                   # log
 
 Buka alamat host di Chrome, lalu login. Selesai. Toolbar sentuh muncul otomatis di bawah layar.
 
+## 🛡️ Mode penuh (Windows)
+
+Cara kerjanya sama seperti RustDesk/Parsec: satu service SYSTEM yang selalu jalan, lalu worker di layar yang sedang aktif.
+
+```mermaid
+flowchart LR
+  SCM["Windows<br/>Service Control"] --> SV["Service RemoteDeskHost<br/>SYSTEM · session 0<br/>+ cloudflared"]
+  SV -- "token SYSTEM<br/>di session layar" --> WK["Worker<br/>RemoteDesk-Host.exe --worker"]
+  WK --> DF["Desktop Default<br/>(aplikasi, UAC)"]
+  WK --> WL["Desktop Winlogon<br/>(layar kunci, Ctrl+Alt+Del)"]
+  SV -. "SendSAS · LockWorkStation" .-> WL
+```
+
+- **Service** `RemoteDeskHost` (otomatis, restart sendiri kalau mati) memantau session layar dan menyalakan ulang worker saat user login/logout/ganti user.
+- **Worker** jalan sebagai SYSTEM di session layar, mengikuti desktop input (Default ⇄ Winlogon ⇄ UAC) setiap 200 ms: video dan input ikut pindah sendiri.
+- **Ctrl+Alt+Del** dikirim lewat `SendSAS`, **kunci layar** lewat `LockWorkStation` di session user.
+- Saat dipasang, installer juga mengatur: `SoftwareSASGeneration=1`, Windows Update tidak auto-restart saat ada yang login (jam aktif 06–23), sleep/hibernate saat dicolok listrik dimatikan, firewall untuk port host (jaringan private).
+- `RemoteDesk-Host.exe --uninstall-service` mengembalikan semuanya dan memindahkan config kembali ke `%APPDATA%`.
+
+| Lokasi | Isi |
+|---|---|
+| `C:\Program Files\RemoteDesk` | exe, ffmpeg, cloudflared |
+| `C:\ProgramData\RemoteDesk` | `config.json`, `service.log`, `worker.log` |
+
 ## 🧭 Cara kerja
 
 ```mermaid
@@ -205,6 +241,8 @@ Arahkan mouse ke tombol toolbar untuk melihat shortcut-nya.
 | <kbd>M</kbd> | Suara nyala/mati |
 | <kbd>V</kbd> | Ketik isi clipboard (untuk aplikasi yang menolak paste) |
 | <kbd>O</kbd> | Ambil file dari PC rumah |
+| <kbd>End</kbd> | Kirim **Ctrl+Alt+Del** ke PC rumah (host Windows mode penuh) |
+| <kbd>L</kbd> | **Kunci** layar PC rumah (host Windows) |
 | <kbd>Q</kbd> | Putuskan |
 
 <details>
@@ -221,8 +259,9 @@ Tombol toolbar (**Kanan, Tengah, 2×, Drag, Scroll, Ctrl, Shift, Alt, Win**): ke
 
 ## 🛠 Pengaturan host
 
-Linux: `~/.config/remotedesk/config.json` · Windows: `%APPDATA%\RemoteDesk\config.json`
-(ubah langsung dengan `--set kunci=nilai`).
+Linux: `~/.config/remotedesk/config.json` · Windows mode penuh: `C:\ProgramData\RemoteDesk\config.json` ·
+Windows mode biasa: `%APPDATA%\RemoteDesk\config.json`
+(ubah langsung dengan `--set kunci=nilai`; di mode penuh service langsung memuat ulang config).
 
 | Kunci | Default | Arti |
 |---|---|---|
@@ -247,7 +286,7 @@ cloudflared tunnel route dns remotedesk remote.domainkamu.com
 ```
 
 Lalu isi `"tunnel_name": "remotedesk"` dan `"tunnel_hostname": "remote.domainkamu.com"` di config,
-restart dengan `systemctl --user restart remotedesk`, dan isi `url=https://remote.domainkamu.com` di `RemoteDesk.ini`.
+restart dengan `systemctl --user restart remotedesk` (Windows: pakai `tunnel_token`, lihat [Mulai cepat](#1a--pc-rumah-dengan-windows-1011-host)), dan isi `url=https://remote.domainkamu.com` di `RemoteDesk.ini`.
 
 </details>
 
@@ -268,14 +307,15 @@ zig cc -target x86_64-windows-gnu -Os -s -municode -Wl,--subsystem,windows \
 remotedesk/
 ├── host/
 │   ├── remotedesk_host.py    # inti (sama untuk semua OS): server, tunnel, clipboard, file
-│   ├── plat_windows.py       # Windows: DXGI/ffmpeg, WASAPI, SendInput, clipboard
+│   ├── plat_windows.py       # Windows: DXGI/ffmpeg, WASAPI, SendInput, clipboard, desktop aktif
+│   ├── win_service.py        # Windows mode penuh: service SYSTEM, worker per session, installer
 │   ├── plat_linux.py         # Linux: portal + GStreamer, uinput, wl-clipboard
 │   ├── media.py · portal.py · input_linux.py   # bagian Linux
 │   ├── windows/BACA-SAYA.txt # panduan di dalam zip host Windows
 │   ├── tools/remotedesk-picker
 │   └── web/index.html        # klien (decoder, toolbar, pengaturan)
 ├── tests/                    # uji inti (backend palsu) + smoke test host sungguhan
-├── .github/workflows/        # build & uji host Windows di runner Windows
+├── .github/workflows/        # build & uji host Windows (mode biasa + mode penuh) di runner Windows
 ├── client-windows/
 │   ├── src/                  # launcher C + ikon
 │   └── dist/                 # RemoteDesk.ini + cadangan .cmd
@@ -312,8 +352,10 @@ Lewat internet sekitar 30–60 ms, tergantung jarak ke server Cloudflare terdeka
 ## 🗺 Rencana
 
 - [ ] Jalur P2P/UDP (WebRTC) untuk latensi lebih rendah
-- [x] Host Windows
+- [x] Host Windows (DXGI + encode GPU AMD/NVIDIA/Intel)
+- [x] Mode penuh Windows: layar kunci, UAC, aplikasi admin, Ctrl+Alt+Del, anti auto-restart
 - [ ] Clipboard gambar
+- [ ] Multi-monitor sekaligus dalam satu jendela
 
 ## 📄 Lisensi
 
