@@ -932,6 +932,7 @@ def main():
     if IS_WIN and args.worker:
         plat.SERVICE_MODE = True
         setup_logging(False)
+        plat.own_job_and_parent_watch()
         args.no_tunnel = True  # tunnel dipegang service, tetap hidup walau worker diganti
         log("Worker mode penuh: pengguna", os.environ.get("REMOTEDESK_USER") or "(belum login)",
             "home", plat.home_dir())

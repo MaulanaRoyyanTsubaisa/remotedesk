@@ -387,10 +387,12 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 
 
 def kill_on_close_job():
-    """Job: kalau handle-nya ditutup / pemiliknya mati, semua proses di dalamnya ikut mati (ffmpeg dll.)."""
+    """Job: kalau handle-nya ditutup / pemiliknya mati, semua proses di dalamnya ikut mati (cloudflared dll.).
+    Proses di session lain (worker) wajib keluar dari job ini (CREATE_BREAKAWAY_FROM_JOB):
+    satu job hanya boleh berisi proses dari satu session."""
     job = kernel32.CreateJobObjectW(None, None)
     info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    info.Basic.LimitFlags = 0x2000 | 0x0800  # KILL_ON_JOB_CLOSE | BREAKAWAY_OK
     kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
     return job
 
@@ -438,38 +440,108 @@ def _env_block(extra):
     return ctypes.create_unicode_buffer(s, len(s))
 
 
-def spawn_in_session(sid, cmd, env_extra=None, token=None, desktop="winsta0\\default", job=None):
-    """Jalankan cmd di session `sid`. token None = salinan token SYSTEM milik service."""
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", W.DWORD), ("cntUsage", W.DWORD), ("th32ProcessID", W.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", W.DWORD), ("cntThreads", W.DWORD),
+                ("th32ParentProcessID", W.DWORD), ("pcPriClassBase", W.LONG), ("dwFlags", W.DWORD),
+                ("szExeFile", W.WCHAR * 260)]
+
+
+kernel32.CreateToolhelp32Snapshot.restype = W.HANDLE
+kernel32.CreateToolhelp32Snapshot.argtypes = (W.DWORD, W.DWORD)
+kernel32.Process32FirstW.argtypes = (W.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+kernel32.Process32NextW.argtypes = (W.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+kernel32.ProcessIdToSessionId.argtypes = (W.DWORD, ctypes.POINTER(W.DWORD))
+kernel32.OpenProcess.restype = W.HANDLE
+kernel32.OpenProcess.argtypes = (W.DWORD, W.BOOL, W.DWORD)
+
+
+def _err(step):
+    e = ctypes.get_last_error()
+    return OSError(e, f"{step}: {ctypes.FormatError(e).strip()} ({e})")
+
+
+def _find_pid(exe_name, sid):
+    snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)
+    if not snap or snap == W.HANDLE(-1).value:
+        return None
+    try:
+        pe = PROCESSENTRY32W(dwSize=ctypes.sizeof(PROCESSENTRY32W))
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if pe.szExeFile.lower() == exe_name:
+                s = W.DWORD()
+                if kernel32.ProcessIdToSessionId(pe.th32ProcessID, ctypes.byref(s)) and s.value == sid:
+                    return pe.th32ProcessID
+            ok = kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        kernel32.CloseHandle(snap)
+    return None
+
+
+def _dup_primary(src, step):
+    tok = W.HANDLE()
+    if not advapi32.DuplicateTokenEx(src, 0x02000000, None, 2, 1, ctypes.byref(tok)):  # Impersonation, Primary
+        raise _err(step)
+    return tok
+
+
+def system_token(sid):
+    """Token SYSTEM yang berada di session `sid`.
+    Cara 1: salin token winlogon.exe di session itu (dipakai banyak software remote).
+    Cara 2: salin token service sendiri lalu ganti session-nya (butuh SeTcbPrivilege)."""
+    errors = []
+    pid = _find_pid("winlogon.exe", sid)
+    if pid:
+        hp = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if hp:
+            src = W.HANDLE()
+            if advapi32.OpenProcessToken(hp, 0x0002 | 0x0008 | 0x0001, ctypes.byref(src)):
+                try:
+                    return _dup_primary(src, "DuplicateTokenEx(winlogon)")
+                except OSError as ex:
+                    errors.append(str(ex))
+                finally:
+                    kernel32.CloseHandle(src)
+            else:
+                errors.append(str(_err("OpenProcessToken(winlogon)")))
+            kernel32.CloseHandle(hp)
+        else:
+            errors.append(str(_err("OpenProcess(winlogon)")))
+    else:
+        errors.append(f"winlogon.exe di session {sid} tidak ditemukan")
+    cur = W.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0xF01FF, ctypes.byref(cur)):
+        raise OSError(5, " | ".join(errors + [str(_err("OpenProcessToken(self)"))]))
+    try:
+        tok = _dup_primary(cur, "DuplicateTokenEx(self)")
+    finally:
+        kernel32.CloseHandle(cur)
+    s = W.DWORD(sid)
+    if not advapi32.SetTokenInformation(tok, 12, ctypes.byref(s), 4):  # TokenSessionId
+        e = _err("SetTokenInformation(SessionId)")
+        kernel32.CloseHandle(tok)
+        raise OSError(e.errno, " | ".join(errors + [str(e)]))
+    return tok
+
+
+def spawn_in_session(sid, cmd, env_extra=None, token=None, desktop="winsta0\\default"):
+    """Jalankan cmd di session `sid`. token None = token SYSTEM di session itu."""
     own = token is None
     if own:
-        cur = W.HANDLE()
-        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0xF01FF, ctypes.byref(cur)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        token = W.HANDLE()
-        ok = advapi32.DuplicateTokenEx(cur, 0x02000000, None, 2, 1, ctypes.byref(token))  # Impersonation, Primary
-        kernel32.CloseHandle(cur)
-        if not ok:
-            raise ctypes.WinError(ctypes.get_last_error())
-        s = W.DWORD(sid)
-        if not advapi32.SetTokenInformation(token, 12, ctypes.byref(s), 4):  # TokenSessionId
-            err = ctypes.get_last_error()
-            kernel32.CloseHandle(token)
-            raise ctypes.WinError(err)
+        token = system_token(sid)
     si = STARTUPINFOW(cb=ctypes.sizeof(STARTUPINFOW), lpDesktop=desktop)
     pi = PROCESS_INFORMATION()
     line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
     env = _env_block(env_extra or {})
-    flags = 0x08000000 | 0x00000004 | 0x00000400  # NO_WINDOW | SUSPENDED | UNICODE_ENVIRONMENT
+    flags = 0x08000000 | 0x00000400 | 0x01000000  # NO_WINDOW | UNICODE_ENVIRONMENT | BREAKAWAY_FROM_JOB
     try:
         if not advapi32.CreateProcessAsUserW(token, None, line, None, None, False, flags, env, None,
                                              ctypes.byref(si), ctypes.byref(pi)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _err("CreateProcessAsUser")
     finally:
         if own:
             kernel32.CloseHandle(token)
-    if job:
-        kernel32.AssignProcessToJobObject(job, pi.hProcess)
-    kernel32.ResumeThread(pi.hThread)
     kernel32.CloseHandle(pi.hThread)
     return pi.hProcess, pi.dwProcessId
 
@@ -486,27 +558,25 @@ class Supervisor:
     def __init__(self, stop, make_tunnel):
         self.stop = stop
         self.make_tunnel = make_tunnel
-        self.worker = None      # (hProcess, job, session, user)
+        self.worker = None      # (hProcess, session, user)
         self.fast_fails = 0
         self.started = 0
 
     def start_worker(self, sid, user):
         prof = user_profile(sid) if user else None
         home = prof or os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"))
-        job = kill_on_close_job()
         h, pid = spawn_in_session(sid, self_cmd("--worker"), {
-            "REMOTEDESK_CONF": str(DATA_DIR), "REMOTEDESK_HOME": home, "REMOTEDESK_USER": user or ""}, job=job)
-        self.worker = (h, job, sid, user)
+            "REMOTEDESK_CONF": str(DATA_DIR), "REMOTEDESK_HOME": home, "REMOTEDESK_USER": user or ""})
+        self.worker = (h, sid, user)
         self.started = time.monotonic()
         log(f"Worker jalan di session {sid} (pengguna: {user or 'belum login'}, pid {pid})")
 
     def stop_worker(self, why):
         if not self.worker:
             return
-        h, job, sid, _ = self.worker
+        h, sid, _ = self.worker
         log(f"Worker session {sid} dihentikan: {why}")
-        kernel32.TerminateJobObject(job, 0)
-        kernel32.CloseHandle(job)
+        kernel32.TerminateProcess(h, 0)  # worker ikut mati bersama induknya, ffmpeg-nya lewat job worker
         kernel32.CloseHandle(h)
         self.worker = None
 
@@ -548,7 +618,7 @@ class Supervisor:
             if sid != INVALID_SESSION:
                 user = session_user(sid)
                 if self.worker:
-                    h, _, wsid, wuser = self.worker
+                    h, wsid, wuser = self.worker
                     if not _alive(h):
                         quick = time.monotonic() - self.started < 15
                         self.fast_fails = self.fast_fails + 1 if quick else 0

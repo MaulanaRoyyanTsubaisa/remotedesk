@@ -1240,3 +1240,49 @@ def release_instance():
     if globals().get("_mutex"):
         kernel32.CloseHandle(_mutex)
         _mutex = None
+
+
+def own_job_and_parent_watch():
+    """Worker service: semua anak (ffmpeg) di job milik worker sendiri, dan worker berhenti begitu
+    proses induknya (bootloader exe / service) dimatikan."""
+    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", W.DWORD),
+                    ("c", ctypes.c_size_t), ("d", ctypes.c_size_t), ("e", W.DWORD), ("f", ctypes.c_size_t),
+                    ("g", W.DWORD), ("h", W.DWORD), ("io", ctypes.c_uint64 * 6), ("m", ctypes.c_size_t * 4)]
+    global _own_job
+    kernel32.CreateJobObjectW.restype = W.HANDLE
+    kernel32.GetCurrentProcess.restype = W.HANDLE
+    _own_job = kernel32.CreateJobObjectW(None, None)
+    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+    kernel32.SetInformationJobObject.argtypes = (W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD)
+    kernel32.AssignProcessToJobObject.argtypes = (W.HANDLE, W.HANDLE)
+    kernel32.SetInformationJobObject(_own_job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    if not kernel32.AssignProcessToJobObject(_own_job, kernel32.GetCurrentProcess()):
+        log("Job worker gagal:", ctypes.get_last_error())
+
+    ppid = None
+    try:
+        import win_service
+        snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)
+        pe = win_service.PROCESSENTRY32W(dwSize=ctypes.sizeof(win_service.PROCESSENTRY32W))
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if pe.th32ProcessID == os.getpid():
+                ppid = pe.th32ParentProcessID
+                break
+            ok = kernel32.Process32NextW(snap, ctypes.byref(pe))
+        kernel32.CloseHandle(snap)
+    except Exception as ex:
+        log("Cari proses induk gagal:", ex)
+    if not ppid:
+        return
+    hp = kernel32.OpenProcess(0x00100000, False, ppid)  # SYNCHRONIZE
+    if not hp:
+        return
+
+    def watch():
+        kernel32.WaitForSingleObject(hp, 0xFFFFFFFF)
+        log("Proses induk berhenti, worker keluar")
+        os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
