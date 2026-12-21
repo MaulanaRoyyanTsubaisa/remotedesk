@@ -217,14 +217,27 @@ class Host:
         self.stream_size = (tw, th)
         self.video = self.screen.video(tw, th, p["fps"], p["kbps"],
                                        self._frame_from_thread, self._video_error_from_thread)
+        v = self.video
+        if hasattr(v, "on_ready"):   # backend yang memilih encoder di thread (Windows)
+            v.on_ready = lambda: self.loop.call_soon_threadsafe(self._video_ready, v)
         try:
-            self.video.start()
+            v.start()
         except Exception:
             self.video = None
             raise
-        log(f"Video mulai: {tw}x{th} @{p['fps']}fps {p['kbps']}kbps encoder={self.video.kind}")
+        if not hasattr(v, "on_ready"):
+            self._video_ready(v)
+
+    def _video_ready(self, v):
+        if v is not self.video:
+            return
+        tw, th = self.stream_size
+        p = PRESETS[self.preset]
+        log(f"Video mulai: {tw}x{th} @{p['fps']}fps {p['kbps']}kbps encoder={v.kind}")
         for c in self.clients:
             c.need_key = True
+        if hasattr(v, "on_ready"):
+            self.send_hello_all()   # encoder baru diketahui sekarang
 
     def stop_video(self):
         if self.video:
@@ -387,7 +400,7 @@ class Host:
             auth = json.loads(first.data) if first.type == WSMsgType.TEXT else {}
         except Exception:
             auth = {}
-        if not hmac.compare_digest(str(auth.get("pw", "")).encode(), self.cfg["password"].encode()):
+        if not hmac.compare_digest(str(auth.get("pw", "")).encode(), str(self.cfg["password"]).encode()):
             fails += 1
             self.fail_count[ip] = (fails, time.time() + 300 if fails >= 8 else 0)
             await asyncio.sleep(1)
@@ -508,8 +521,8 @@ class Host:
     def set_clipboard(self, text):
         if not text or text == self.clip_last:
             return
-        self.clip_last = text
         if plat.set_clipboard(text):
+            self.clip_last = text   # gagal (clipboard sibuk) -> boleh dicoba lagi
             log(f"Clipboard dari klien ({len(text)} karakter)")
 
     async def clipboard_watch(self):
@@ -584,7 +597,7 @@ class Host:
             items.append({"n": e.name, "d": e.is_dir(), "s": st.st_size, "m": int(st.st_mtime)})
         items.sort(key=lambda i: (not i["d"], i["n"].lower()))
         hm = home().resolve()
-        rel = "" if p == hm else str(p.relative_to(hm))
+        rel = "" if p == hm else p.relative_to(hm).as_posix()
         return web.json_response({"path": rel, "items": items[:5000]})
 
     async def api_dl(self, request):
@@ -752,7 +765,12 @@ def save_config(cfg):
     CONF_FILE.write_text(json.dumps(cfg, indent=2))
 
 
-def parse_value(v):
+TEXT_KEYS = {"password", "monitor", "tunnel_name", "tunnel_hostname", "tunnel_token", "ntfy_topic"}
+
+
+def parse_value(v, key=""):
+    if key in TEXT_KEYS:
+        return v   # password "001234" tetap teks
     if v.lower() in ("true", "false"):
         return v.lower() == "true"
     return int(v) if re.fullmatch(r"-?\d+", v) else v
@@ -812,7 +830,10 @@ class TunnelRunner:
     """cloudflared di dalam service (thread + event loop sendiri)."""
 
     def __init__(self):
+        import threading
         self.loop = self.task = self.thread = None
+        self.lock = threading.Lock()
+        self.stopped = False
 
     def start(self):
         import threading
@@ -826,7 +847,10 @@ class TunnelRunner:
                 return
             h = Host(cfg, argparse.Namespace(bind="127.0.0.1", no_tunnel=False))
             h.loop = self.loop
-            self.task = self.loop.create_task(h.run_tunnel())
+            with self.lock:
+                if self.stopped:   # stop() datang saat config dimuat
+                    return
+                self.task = self.loop.create_task(h.run_tunnel())
             try:
                 self.loop.run_until_complete(self.task)
             except BaseException:
@@ -835,11 +859,13 @@ class TunnelRunner:
         self.thread.start()
 
     def stop(self):
-        if self.loop and self.task and not self.loop.is_closed():
-            try:
-                self.loop.call_soon_threadsafe(self.task.cancel)
-            except RuntimeError:
-                pass
+        with self.lock:
+            self.stopped = True
+            if self.loop and self.task and not self.loop.is_closed():
+                try:
+                    self.loop.call_soon_threadsafe(self.task.cancel)
+                except RuntimeError:
+                    pass
         if self.thread:
             self.thread.join(5)
 
@@ -951,7 +977,7 @@ def main():
     if args.set:
         for kv in args.set:
             k, _, v = kv.partition("=")
-            cfg[k.strip()] = parse_value(v.strip())
+            cfg[k.strip()] = parse_value(v.strip(), k.strip())
         save_config(cfg)
         print(f"Config disimpan: {CONF_FILE}")
         if IS_WIN and plat.service_installed():

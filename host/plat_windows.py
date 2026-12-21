@@ -620,6 +620,7 @@ class FFVideo:
         self.proc = None
         self.stopped = False
         self.kind = "?"
+        self.on_ready = None   # dipanggil (dari thread) setelah encoder terpilih dan ffmpeg jalan
         self.err_tail = deque(maxlen=20)
 
     def _pick(self):
@@ -629,6 +630,8 @@ class FFVideo:
             return cands[_chain_cache[key]]
         mon = dict(self.mon, fps=self.fps)
         for i, (enc, chain, mode) in enumerate(cands):
+            if self.stopped:
+                raise RuntimeError("dibatalkan")
             cmd = _ff_cmd(mon, chain, mode, _enc_args(enc, self.kbps, self.fps),
                           ["-frames:v", "3", "-f", "null", "-"])
             ok, why = _ff_probe(cmd)
@@ -642,7 +645,25 @@ class FFVideo:
         raise RuntimeError("Tidak ada encoder H.264 yang jalan (layar terkunci / UAC sedang tampil?)")
 
     def start(self):
+        """Tidak memblokir: uji encoder (bisa belasan detik) jalan di thread sendiri, bukan di event loop."""
+        threading.Thread(target=self._start_bg, daemon=True).start()
+
+    def _start_bg(self):
+        try:
+            self._start()
+        except Exception as ex:
+            if not self.stopped:
+                self.on_error(str(ex))
+            return
+        if self.stopped:
+            self.stop()
+        elif self.on_ready:
+            self.on_ready()
+
+    def _start(self):
         enc, chain, mode = self._pick()
+        if self.stopped:
+            return
         self.kind = enc if mode != "gdi" else f"{enc} (gdi)"
         cmd = _ff_cmd(dict(self.mon, fps=self.fps), chain, mode, _enc_args(enc, self.kbps, self.fps),
                       ["-flush_packets", "1", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"])
@@ -1275,14 +1296,17 @@ def own_job_and_parent_watch():
         kernel32.CloseHandle(snap)
     except Exception as ex:
         log("Cari proses induk gagal:", ex)
-    if not ppid:
-        return
-    hp = kernel32.OpenProcess(0x00100000, False, ppid)  # SYNCHRONIZE
-    if not hp:
-        return
+    # induk langsung (bootloader exe) + proses service; salah satu mati -> worker keluar,
+    # supaya service yang dihidupkan ulang SCM tidak bertabrakan dengan worker lama
+    pids = {ppid, int(os.environ.get("REMOTEDESK_SUPERVISOR_PID", "0") or 0)} - {None, 0}
+    for pid in pids:
+        hp = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not hp:
+            log("Proses induk", pid, "sudah tidak ada, worker keluar")
+            os._exit(0)
 
-    def watch():
-        kernel32.WaitForSingleObject(hp, 0xFFFFFFFF)
-        log("Proses induk berhenti, worker keluar")
-        os._exit(0)
-    threading.Thread(target=watch, daemon=True).start()
+        def watch(hp=hp, pid=pid):
+            kernel32.WaitForSingleObject(hp, 0xFFFFFFFF)
+            log("Proses induk", pid, "berhenti, worker keluar")
+            os._exit(0)
+        threading.Thread(target=watch, daemon=True).start()

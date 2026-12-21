@@ -644,9 +644,13 @@ function keyEv(e, d) {
   // Ctrl+V / Shift+Insert: kirim dulu clipboard kantor ke rumah, baru tombolnya
   if (clipSync && ((c === "KeyV" && e.ctrlKey) || (c === "Insert" && e.shiftKey))) {
     if (d && !e.repeat) {
-      held.add(c); vHold = { up: false };
+      held.add(c); vHold = { up: false, cancel: false };
       const h = vHold;
-      pushLocalClip().finally(() => { send({ t: "k", c, d: 1 }); if (h.up) { send({ t: "k", c, d: 0 }); held.delete(c); } vHold = null; });
+      pushLocalClip().finally(() => {
+        if (vHold === h) vHold = null;
+        if (h.cancel) return;   // dibatalkan releaseHeld() (mis. Ctrl+Alt+Del / kunci)
+        send({ t: "k", c, d: 1 }); if (h.up) { send({ t: "k", c, d: 0 }); held.delete(c); }
+      });
       return;
     }
     if (!d && vHold) { vHold.up = true; return; }
@@ -669,7 +673,10 @@ function lockHost() {
   if (!hostCaps.includes("lock")) return;
   releaseHeld(); send({ t: "lock" }); toast("🔒 PC rumah dikunci", 2000);
 }
-function releaseHeld() { for (const c of held) send({ t: "k", c, d: 0 }); held.clear(); send({ t: "rel" }); }
+function releaseHeld() {
+  if (vHold) { vHold.cancel = true; vHold = null; }
+  for (const c of held) send({ t: "k", c, d: 0 }); held.clear(); send({ t: "rel" });
+}
 // ---------------- clipboard dua arah ----------------
 let sessTok = "", clipSync = store.get("clip", "1") === "1", lastClip = null, pendingClip = null, vHold = null;
 async function pushLocalClip() {
