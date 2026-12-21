@@ -127,20 +127,23 @@ jobs:
             }
             "::notice title=tunnel-smoke::rc=$rc $((Get-Content tsmoke.json -Raw) -replace "`r?`n", ' ')"
           }
-          # tombol "Simpan & sambungkan" dari jendela terpisah: host lama berhenti, host baru jalan
+          # tombol "Simpan & sambungkan" dari jendela terpisah: host yang jalan membaca ulang config
           $old = $st.url
-          # -Wait juga menunggu proses anak (host baru yang memang terus jalan): tunggu prosesnya saja
-          $r = Start-Process $exe -ArgumentList "--restart-host" -RedirectStandardOutput restart.txt -PassThru
-          if (-not $r.WaitForExit(30000)) { "::error title=restart::--restart-host tidak selesai"; $rc = 1 }
-          "::notice title=restart::$(Get-Content restart.txt -Raw)"
+          $r = Start-Process $exe -ArgumentList "--reload-host" -RedirectStandardOutput reload.txt -PassThru
+          if (-not $r.WaitForExit(30000)) { "::error title=reload::--reload-host tidak selesai"; $rc = 1 }
+          "::notice title=reload::$(Get-Content reload.txt -Raw)"
           $st2 = $null
           for ($i = 0; $i -lt 60; $i++) {
             Start-Sleep 1
             try { $st2 = Get-Content "$env:APPDATA/RemoteDesk/tunnel.json" -Raw | ConvertFrom-Json } catch {}
             if ($st2.state -eq "ok" -and $st2.url -ne $old) { break }
           }
-          "::notice title=restart-tunnel::$($st2 | ConvertTo-Json -Compress)"
-          if (-not ($st2.state -eq "ok" -and $st2.url -ne $old)) { "::error title=restart::host baru tidak tersambung"; $rc = 1 }
+          "::notice title=reload-tunnel::$($st2 | ConvertTo-Json -Compress)"
+          if (-not ($st2.state -eq "ok" -and $st2.url -ne $old)) {
+            "::error title=reload::tunnel tidak tersambung ulang"
+            "::notice title=reload-hostlog::$((Get-Content "$env:APPDATA/RemoteDesk/host.log" -Tail 15) -join ' || ')"
+            $rc = 1
+          }
           $p = Get-Process RemoteDesk-Host -ErrorAction SilentlyContinue | Select-Object -First 1
           & $exe --stop
           Start-Sleep 3

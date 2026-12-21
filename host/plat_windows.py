@@ -1177,6 +1177,7 @@ async def clipboard_watch(on_text):
 # =====================================================================
 MUTEX_NAME = "Local\\RemoteDeskHost"
 STOP_EVENT = "Local\\RemoteDeskHostStop"
+RELOAD_EVENT = "Local\\RemoteDeskHostReload"   # jendela info / --set: pakai config baru (mode biasa)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 kernel32.CreateMutexW.restype = W.HANDLE
@@ -1203,10 +1204,29 @@ def signal_stop_other():
 
 def watch_stop_event(callback):
     h = kernel32.CreateEventW(None, True, False, STOP_EVENT)
+    kernel32.ResetEvent(h)   # sisa sinyal "berhenti" untuk host sebelumnya jangan ikut mematikan host ini
 
     def run():
         kernel32.WaitForSingleObject(h, 0xFFFFFFFF)
         callback()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def signal_reload_other():
+    h = kernel32.OpenEventW(0x0002, False, RELOAD_EVENT)  # EVENT_MODIFY_STATE
+    if h:
+        kernel32.SetEvent(h)
+        kernel32.CloseHandle(h)
+        return True
+    return False
+
+
+def watch_reload_event(callback):
+    h = kernel32.CreateEventW(None, False, False, RELOAD_EVENT)   # auto-reset: sekali sinyal, sekali reload
+
+    def run():
+        while kernel32.WaitForSingleObject(h, 0xFFFFFFFF) == 0:
+            callback()
     threading.Thread(target=run, daemon=True).start()
 
 
