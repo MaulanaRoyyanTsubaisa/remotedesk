@@ -31,6 +31,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install aiohttp pyaudiowpatch pyinstaller
 
+      - name: Playwright (tes di Chrome)
+        run: |
+          npm install --no-save --no-package-lock playwright
+          New-Item -ItemType Directory -Force test-results | Out-Null
+
       - name: Download ffmpeg + cloudflared
         run: |
           New-Item -ItemType Directory -Force bin | Out-Null
@@ -86,10 +91,14 @@ jobs:
           $rc = $LASTEXITCODE
           $s = (Get-Content smoke.json -Raw) -replace "`r?`n", " "
           "::notice title=smoke::rc=$rc $s"
+          $b = node tests/browser_check.mjs http://127.0.0.1:8765 $cfg.password test-results/chrome-biasa 15
+          "::notice title=chrome (mode biasa)::rc=$LASTEXITCODE $b"
+          if ($rc -eq 0) { $rc = $LASTEXITCODE }
           Start-Sleep 1
           RemoteDesk-Host/RemoteDesk-Host.exe --stop
           Start-Sleep 3
           if (-not $p.HasExited) { Stop-Process $p -Force }
+          Copy-Item "$env:APPDATA/RemoteDesk/host.log" test-results/host-mode-biasa.log -ErrorAction SilentlyContinue
           $log = (Get-Content "$env:APPDATA/RemoteDesk/host.log" -Tail 40) -join " || "
           "::notice title=hostlog::$log"
           $clip = Get-Clipboard
@@ -166,6 +175,10 @@ jobs:
           python tests/smoke_client.py http://127.0.0.1:8765 $cfg.password --seconds 14 --lock-after 4 --sas > svc.json
           $rc = $LASTEXITCODE
           "::notice title=service-smoke::rc=$rc $((Get-Content svc.json -Raw) -replace "`r?`n", ' ')"
+          $b = node tests/browser_check.mjs http://127.0.0.1:8765 $cfg.password test-results/chrome-mode-penuh 15
+          $brc = $LASTEXITCODE
+          "::notice title=chrome (mode penuh)::rc=$brc $b"
+          if ($rc -eq 0) { $rc = $brc }
           # tunnel dijalankan service (SYSTEM): alamat dari internet harus bisa dipakai
           $st = $null
           for ($i = 0; $i -lt 60; $i++) {
@@ -188,12 +201,21 @@ jobs:
           if ($rc -eq 0) { $rc = $trc }
           "::notice title=service.log::$((Get-Content "$env:ProgramData/RemoteDesk/service.log" -Tail 25) -join ' || ')"
           "::notice title=worker-log::$((Get-Content "$env:ProgramData/RemoteDesk/host.log" -Tail 40) -join ' || ')"
+          Copy-Item "$env:ProgramData/RemoteDesk/host.log" test-results/host-mode-penuh.log -ErrorAction SilentlyContinue
+          Copy-Item "$env:ProgramData/RemoteDesk/service.log" test-results/service.log -ErrorAction SilentlyContinue
           $u = Start-Process $exe -ArgumentList "--uninstall-service","--quiet" -Wait -PassThru
           "::notice title=uninstall::exit=$($u.ExitCode) $((sc.exe query RemoteDeskHost) -join ' ')"
           if ($rc -ne 0) { exit $rc }
           if ($u.ExitCode -ne 0) { "::error title=uninstall::exit $($u.ExitCode)"; exit 1 }
           if (Get-Service RemoteDeskHost -ErrorAction SilentlyContinue) { "::error title=uninstall::service masih ada"; exit 1 }
           exit 0
+
+      # screenshot Chrome + log host: bisa dilihat tanpa PC rumah
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hasil-tes-windows
+          path: test-results/
 
       - name: Fail if smoke failed
         if: steps.smoke.outcome != 'success' || steps.tunnel.outcome != 'success' || steps.service.outcome != 'success'
