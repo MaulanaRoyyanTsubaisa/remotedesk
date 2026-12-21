@@ -261,6 +261,9 @@ class Host:
     def on_video_error(self, msg):
         log("Error video:", msg)
         self.stop_video()
+        note = json.dumps({"t": "note", "v": "Layar PC rumah gagal direkam: " + str(msg)[:300]})
+        for c in self.clients:
+            asyncio.ensure_future(self._safe_send_str(c, note))
         if self.clients:
             # mis. layar terkunci / UAC (Windows) atau portal hilang: coba lagi bertahap
             self.loop.call_later(self.retry_delay, self.retry_video)
@@ -1155,6 +1158,11 @@ def win_user():
     return f"{dom}\\{user}" if dom and user else user
 
 
+def win_service_data_dir():
+    import win_service
+    return win_service.DATA_DIR
+
+
 def win_install(args):
     """--install-service / --uninstall-service (proses admin)."""
     import win_service
@@ -1251,7 +1259,7 @@ def main():
         # dipanggil langsung (bukan proses admin anak, yang membawa --from-conf): langsung tampilkan password & alamat
         if (code == 0 and args.install_service and not args.quiet and not args.from_conf
                 and plat.service_installed()):
-            use_conf_dir(plat.config_dir())
+            use_conf_dir(win_service_data_dir())
             show_info(InfoSource(service=True))
         sys.exit(code)
 
@@ -1321,7 +1329,7 @@ def main():
                 code = win_install(args)
                 if code == 0:
                     if plat.service_installed():
-                        use_conf_dir(plat.config_dir())   # config sekarang di ProgramData
+                        use_conf_dir(win_service_data_dir())   # config sekarang di ProgramData
                         show_info(InfoSource(service=True))
                     return
                 plat.single_instance()
