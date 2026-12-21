@@ -87,7 +87,7 @@ jobs:
             if (Test-NetConnection 127.0.0.1 -Port 8765 -InformationLevel Quiet -WarningAction SilentlyContinue) { break }
             Start-Sleep 1
           }
-          python tests/smoke_client.py http://127.0.0.1:8765 $cfg.password --seconds 8 --clip "halo dari kantor" > smoke.json
+          python tests/smoke_client.py http://127.0.0.1:8765 "--password=$($cfg.password)" --seconds 8 --clip "halo dari kantor" > smoke.json
           $rc = $LASTEXITCODE
           $s = (Get-Content smoke.json -Raw) -replace "`r?`n", " "
           "::notice title=smoke::rc=$rc $s"
@@ -131,7 +131,7 @@ jobs:
           if ($st.state -eq "ok") {
             for ($t = 0; $t -lt 6 -and $rc -ne 0; $t++) {   # DNS trycloudflare baru butuh beberapa detik
               Start-Sleep 5
-              python tests/smoke_client.py $st.url $cfg.password --seconds 6 > tsmoke.json
+              python tests/smoke_client.py $st.url "--password=$($cfg.password)" --seconds 6 > tsmoke.json
               $rc = $LASTEXITCODE
             }
             "::notice title=tunnel-smoke::rc=$rc $((Get-Content tsmoke.json -Raw) -replace "`r?`n", ' ')"
@@ -172,7 +172,7 @@ jobs:
             if (Test-NetConnection 127.0.0.1 -Port 8765 -InformationLevel Quiet -WarningAction SilentlyContinue) { break }
             Start-Sleep 1
           }
-          python tests/smoke_client.py http://127.0.0.1:8765 $cfg.password --seconds 14 --lock-after 4 --sas > svc.json
+          python tests/smoke_client.py http://127.0.0.1:8765 "--password=$($cfg.password)" --seconds 14 --lock-after 4 --sas > svc.json
           $rc = $LASTEXITCODE
           "::notice title=service-smoke::rc=$rc $((Get-Content svc.json -Raw) -replace "`r?`n", ' ')"
           $b = node tests/browser_check.mjs http://127.0.0.1:8765 $cfg.password test-results/chrome-mode-penuh 15
@@ -193,7 +193,7 @@ jobs:
           if ($st.state -eq "ok") {
             for ($t = 0; $t -lt 6 -and $trc -ne 0; $t++) {
               Start-Sleep 5
-              python tests/smoke_client.py $st.url $cfg.password --seconds 6 > stsmoke.json
+              python tests/smoke_client.py $st.url "--password=$($cfg.password)" --seconds 6 > stsmoke.json
               $trc = $LASTEXITCODE
             }
             "::notice title=service-tunnel-smoke::rc=$trc $((Get-Content stsmoke.json -Raw) -replace "`r?`n", ' ')"

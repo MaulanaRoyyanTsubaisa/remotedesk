@@ -115,14 +115,16 @@ async def run(url, pw, seconds, need_audio, clip_text, lock_after=0, sas=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url")
-    ap.add_argument("password")
+    ap.add_argument("password", nargs="?")
+    # password acak bisa diawali "-" (token_urlsafe): --password=... aman dibaca argparse
+    ap.add_argument("--password", dest="password_opt")
     ap.add_argument("--seconds", type=float, default=5)
     ap.add_argument("--need-audio", action="store_true")
     ap.add_argument("--clip", default="")
     ap.add_argument("--lock-after", type=float, default=0, help="kirim perintah kunci layar setelah N detik")
     ap.add_argument("--sas", action="store_true", help="kirim juga Ctrl+Alt+Del setelah kunci")
     a = ap.parse_args()
-    sys.exit(0 if asyncio.run(run(a.url, a.password, a.seconds, a.need_audio, a.clip, a.lock_after, a.sas)) else 1)
+    sys.exit(0 if asyncio.run(run(a.url, a.password_opt or a.password, a.seconds, a.need_audio, a.clip, a.lock_after, a.sas)) else 1)
 
 
 if __name__ == "__main__":
