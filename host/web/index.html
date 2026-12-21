@@ -330,6 +330,8 @@ function onText(m, pw) {
     resetDecoder();
   } else if (m.t === "clip") {
     onRemoteClip(m.v);
+  } else if (m.t === "note") {
+    toast("⚠️ " + m.v, 8000);
   } else if (m.t === "pong") {
     rtt = performance.now() - m.c; srvFps = m.fps;
   }
