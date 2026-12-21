@@ -170,7 +170,7 @@ class Host:
         self.retry_delay = 1
         self.tunnel_url = None
         self.tunnel_task = None
-        self.stop_ev = None
+        self.stop_ev = asyncio.Event()   # dibuat sejak awal: jendela info bisa minta berhenti kapan saja
         self.cur_monitor = ""
         self.frames = 0
         self.fps_shown = 0
@@ -639,6 +639,22 @@ class Host:
         if problem:
             log("Tunnel:", problem)
         local = f"http://127.0.0.1:{self.cfg['port']}"
+        beat = asyncio.ensure_future(self._status_heartbeat())
+        try:
+            await self._tunnel_loop(exe, mode, name, token, hostname, problem, local, env, extra, backoff)
+        finally:
+            beat.cancel()
+
+    async def _status_heartbeat(self):
+        """Perbarui waktu di tunnel.json supaya jendela info tahu host masih hidup."""
+        while True:
+            await asyncio.sleep(STATUS_BEAT)
+            st = read_tunnel_status()
+            if st.get("state") in ("ok", "connecting", "error"):
+                st.pop("time", None)
+                write_tunnel_status(st.pop("state"), **st)
+
+    async def _tunnel_loop(self, exe, mode, name, token, hostname, problem, local, env, extra, backoff):
         while True:
             if mode == "token":
                 # token dari `cloudflared tunnel token <nama>` / dashboard Zero Trust
@@ -754,10 +770,10 @@ class Host:
         log(f"Config   : {CONF_FILE}")
         log("=" * 60)
         tasks = [asyncio.ensure_future(self.fps_counter()), asyncio.ensure_future(self.clipboard_watch())]
-        self.tunnel_task = None
-        if self.cfg.get("tunnel") and not self.args.no_tunnel:
+        # reload_tunnel() dari jendela info mungkin sudah membuat tunnel saat server masih menyiapkan diri
+        if self.tunnel_task is None and self.cfg.get("tunnel") and not self.args.no_tunnel:
             self.tunnel_task = asyncio.ensure_future(self.run_tunnel())
-        self.stop_ev = stop = asyncio.Event()
+        stop = self.stop_ev
         for s in (signal.SIGINT, signal.SIGTERM):
             try:
                 self.loop.add_signal_handler(s, stop.set)
@@ -916,6 +932,16 @@ def write_tunnel_status(state, **kw):
         pass
 
 
+STATUS_BEAT, STATUS_STALE = 15, 50   # detik
+
+
+def status_alive(st):
+    """Status dari host yang mati mendadak tidak diperbarui lagi: anggap tidak aktif."""
+    if st.get("state") in ("ok", "connecting", "error") and time.time() - st.get("time", 0) > STATUS_STALE:
+        return {"state": "off", "msg": "Host tidak jalan / tidak merespons"}
+    return st
+
+
 def read_tunnel_status():
     try:
         return json.loads((CONF_DIR / "tunnel.json").read_text())
@@ -927,12 +953,11 @@ def address(cfg):
     """Alamat internet yang benar-benar aktif sekarang (atau keterangan kenapa belum ada)."""
     if not cfg.get("tunnel"):
         return "(tunnel dimatikan, hanya LAN)"
-    st = read_tunnel_status()
+    st = status_alive(read_tunnel_status())
     if st.get("state") == "ok" and st.get("url"):
         return st["url"]
-    mode, _ = tunnel_mode(cfg)
-    if mode != "quick" and tunnel_host(cfg):
-        return f"https://{tunnel_host(cfg)}"
+    if st.get("state") == "error":
+        return "(belum tersambung, lihat status)"
     return "(sedang menghubungkan...)"
 
 
@@ -971,7 +996,7 @@ class InfoSource:
 
     def info(self):
         cfg = self.cfg()
-        st = read_tunnel_status()
+        st = status_alive(read_tunnel_status())
         state, msg = st.get("state", "connecting"), st.get("msg", "")
         if not cfg.get("tunnel", True):
             state, msg = "off", "Tunnel dimatikan di config (hanya LAN)"
@@ -1008,8 +1033,12 @@ class InfoSource:
             win_service.signal_event(plat.EV_RELOAD)
         elif self.host and self.host.loop:
             self.host.loop.call_soon_threadsafe(self.host.reload_tunnel, cfg)
+        elif getattr(self, "stop", None):
+            # host mode biasa jalan di proses lain: matikan lalu nyalakan lagi dengan config baru
+            if not restart_standalone_host():
+                return "Tersimpan, tapi host lama tidak mau berhenti. Matikan lalu buka lagi RemoteDesk-Host.exe."
         else:
-            return "Tersimpan. Buka ulang RemoteDesk-Host.exe supaya dipakai."
+            return "Tersimpan. Nyalakan RemoteDesk-Host.exe supaya dipakai."
         return ("Tersimpan ✓ Menyambungkan ulang... lihat status di atas." if token else
                 "Tersimpan ✓ Kembali ke alamat trycloudflare acak.")
 
@@ -1018,6 +1047,24 @@ class InfoSource:
             self.host.loop.call_soon_threadsafe(self.host.request_stop)
         else:
             plat.signal_stop_other()
+
+
+def restart_standalone_host():
+    """Dari jendela info terpisah (Windows, mode biasa): hentikan host yang jalan, lalu jalankan lagi."""
+    import subprocess
+    plat.signal_stop_other()
+    for _ in range(50):
+        free = plat.single_instance()
+        plat.release_instance()
+        if free:
+            break
+        time.sleep(0.2)
+    else:
+        return False
+    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
+    subprocess.Popen(cmd + ["--quiet"], creationflags=0x00000008 | 0x00000200 | 0x08000000,
+                     close_fds=True)   # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
+    return True
 
 
 def show_info(src, wait=True):
@@ -1187,6 +1234,7 @@ def main():
     ap.add_argument("--for-user", help=argparse.SUPPRESS)
     ap.add_argument("--info-dump", action="store_true", help=argparse.SUPPRESS)      # tes CI
     ap.add_argument("--info-selftest", action="store_true", help=argparse.SUPPRESS)  # tes CI: jendela bisa dibuka
+    ap.add_argument("--restart-host", action="store_true", help=argparse.SUPPRESS)   # tes CI: restart dari jendela
     if IS_WIN:
         plat.attach_parent_console()
     args = ap.parse_args()
@@ -1229,6 +1277,9 @@ def main():
     if args.show_config:
         print(json.dumps(cfg, indent=2))
         return
+    if IS_WIN and args.restart_host:
+        print("restart", restart_standalone_host())
+        return
     if args.info_dump or args.info_selftest:
         src = InfoSource(service=IS_WIN and plat.service_installed())
         if args.info_selftest:
@@ -1259,6 +1310,7 @@ def main():
         if not plat.single_instance():
             if args.quiet or args.console:
                 return
+            plat.release_instance()   # jangan menahan mutex: host baru (restart dari jendela ini) harus bisa jalan
             show_info(InfoSource(can_stop=True))   # host sudah jalan: tampilkan info + tombol Matikan
             return
         if not (args.quiet or args.console) and (first_run or not plat.autostart_enabled()):
