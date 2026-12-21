@@ -540,6 +540,7 @@ _ff_filters = None
 _chain_cache = {}   # (adapter, output, w, h, fps, desktop) -> index kandidat yang berhasil
 _chain_bad = {}     # kunci yang sama -> {index: waktu}: lolos uji tapi tidak mengirim frame sungguhan
 BAD_TTL = 600       # detik: setelah itu kandidat yang dicoret boleh dicoba lagi
+FORCE_ENCODER = ""  # dari config "encoder" (amf/nvenc/qsv/mf-hw/mf/x264); kosong = otomatis
 
 
 def ff_filters():
@@ -602,6 +603,10 @@ def _candidates(mon, w, h, fps):
     # Tanpa GPU / D3D11 video (VM, Remote Desktop, driver dasar): GDI + encoder CPU
     gdi = (f"scale={w}:{h}:flags=bilinear," if scale else "") + "format=nv12"
     cands += [("mf", gdi, "gdi"), ("x264", gdi.replace("format=nv12", "format=yuv420p"), "gdi")]
+    if FORCE_ENCODER:
+        forced = [c for c in cands if c[0] == FORCE_ENCODER]
+        if forced:
+            return forced + [c for c in cands if c[2] == "gdi" and c not in forced]
     return cands
 
 
@@ -630,7 +635,7 @@ class FFVideo:
         self.err_tail = deque(maxlen=20)
 
     def _pick(self):
-        key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps, _desktop)
+        key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps, _desktop, FORCE_ENCODER)
         cands = _candidates(self.mon, self.w, self.h, self.fps)
         if key in _chain_cache:
             return (_chain_cache[key],) + cands[_chain_cache[key]]
@@ -678,7 +683,7 @@ class FFVideo:
         self.kind = enc if mode != "gdi" else f"{enc} (gdi)"
         cmd = _ff_cmd(dict(self.mon, fps=self.fps), chain, mode, _enc_args(enc, self.kbps, self.fps),
                       ["-flush_packets", "1", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"])
-        self.key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps, _desktop)
+        self.key = (self.mon["adapter"], self.mon["output"], self.w, self.h, self.fps, _desktop, FORCE_ENCODER)
         self.t_start = time.monotonic()
         self.nframes = 0
         self.nkeys = 0
@@ -687,6 +692,12 @@ class FFVideo:
         threading.Thread(target=self._read_err, args=(proc,), daemon=True).start()
         threading.Thread(target=self._read_flv, args=(proc,), daemon=True).start()
         threading.Thread(target=self._watchdog, args=(proc,), daemon=True).start()
+
+    def mark_bad(self):
+        """Klien melapor video encoder ini tidak bisa ditampilkan: jangan dipilih lagi (sampai BAD_TTL)."""
+        if getattr(self, "idx", None) is not None:
+            _chain_bad.setdefault(self.key, {})[self.idx] = time.monotonic()
+            _chain_cache.pop(self.key, None)
 
     def _watchdog(self, proc):
         """Encoder bisa lolos uji 3 frame tapi lalu diam (pernah terjadi dengan AMF): layar hitam.
