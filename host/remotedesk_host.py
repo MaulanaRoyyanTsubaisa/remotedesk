@@ -217,6 +217,7 @@ class Host:
         tw = even(nw * th / nh)
         th = even(th)
         self.stream_size = (tw, th)
+        plat.FORCE_ENCODER = str(self.cfg.get("encoder", "") or "")   # mis. --set encoder=mf
         self.video = self.screen.video(tw, th, p["fps"], p["kbps"],
                                        self._frame_from_thread, self._video_error_from_thread)
         v = self.video
@@ -496,6 +497,14 @@ class Host:
             if inp:
                 inp.release_all()
             plat.lock_screen()
+        elif t == "badenc":
+            # klien menerima video tapi tidak bisa menampilkannya: coret encoder ini, pakai yang lain
+            v = self.video
+            if v is not None and hasattr(v, "mark_bad") and str(m.get("enc")) == v.kind:
+                log(f"Klien {c.ip}: video encoder {v.kind} tidak bisa ditampilkan, ganti encoder")
+                v.mark_bad()
+                self.stop_video()
+                self.start_video()
         elif t == "dbg":
             if m.get("v"):
                 log(f"Klien {c.ip}: {str(m.get('v'))[:300]}")
@@ -847,7 +856,7 @@ def save_pref(key, value):
     save_config(cfg)
 
 
-TEXT_KEYS = {"password", "monitor", "tunnel_name", "tunnel_hostname", "tunnel_token", "ntfy_topic"}
+TEXT_KEYS = {"password", "monitor", "encoder", "tunnel_name", "tunnel_hostname", "tunnel_token", "ntfy_topic"}
 
 
 def normalize_tunnel(cfg):

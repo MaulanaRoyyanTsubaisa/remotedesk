@@ -271,6 +271,7 @@ const isTouch = matchMedia("(pointer: coarse)").matches;
 let ws = null, decoder = null, codecStr = null, ts = 0, wantKey = true;
 let audioCtx = null, adec = null, audioNext = 0, audioOn = store.get("audio", "1") !== "0";
 let streamW = 1280, streamH = 720, connected = false, manualClose = false, retry = 0;
+let blindSecs = 0; const badSent = new Set();
 let rtt = 0, srvFps = 0, decFps = 0, decCount = 0, kbps = 0, bytes = 0, hwMode = "-", hostName = "", encName = "";
 let localCursor = store.get("cursor", "0") === "1";
 let touchMode = store.get("touch", "direct");
@@ -1049,6 +1050,13 @@ if (isTouch) $("bKbd").style.display = ""; else $("bKbd").style.display = "none"
 setInterval(() => {
   send({ t: "ping", c: performance.now() });
   decFps = decCount; decCount = 0; kbps = Math.round(bytes * 8 / 1000); bytes = 0;
+  // data video masuk tapi tidak ada satu frame pun yang tampil: minta host ganti encoder
+  if (connected && kbps > 0 && decFps === 0) {
+    if (++blindSecs === 4 && encName && !badSent.has(encName)) {
+      badSent.add(encName); report(`encoder ${encName}: ${kbps} kbps masuk tapi 0 frame tampil`);
+      send({ t: "badenc", enc: encName });
+    }
+  } else blindSecs = 0;
   const dec = hwMode === "prefer-hardware" ? "GPU" : "CPU";
   $("stats").textContent = `${hostName || "-"} · encoder ${encName || "-"}\n${streamW}x${streamH} · ${decFps} fps · ${(kbps / 1000).toFixed(1)} Mb/s\nping ${Math.round(rtt)} ms · decode ${dec}`;
   $("dStat").textContent = `${Math.round(rtt)}ms · ${decFps}fps`;
