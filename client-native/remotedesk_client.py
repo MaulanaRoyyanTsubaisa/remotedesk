@@ -260,7 +260,7 @@ class Net:
         self.resolve = resolve   # alamat quick tunnel berganti tiap host restart: cari ulang saat putus
         self.url, self.pw, self.video, self.audio = url, pw, video, audio
         self.events = queue.Queue()
-        self.bytes = 0
+        self.bytes = self.vbytes = 0
         self.ws = self.session = None
         self.tok = ""
         self.closed = False
@@ -303,11 +303,14 @@ class Net:
                     async with self.session.post(self.url + "/api/upload", params=q, data=part,
                                                  headers={"X-Token": self.tok}) as r:
                         r.raise_for_status()
+                        done = (await r.json()).get("done")
                     off += len(part)
                     pct = 100 * off // max(total, 1)
                     self.events.put({"t": "say", "v": f"mengirim {path.name}: {pct}%"})
-                    if off >= total or not part:
+                    if done:
                         break
+                    if not part or off >= total:
+                        raise ValueError("ukuran file berubah saat dikirim")
             self.events.put({"t": "say", "v": f"{path.name} terkirim ke PC rumah"})
         except Exception as ex:
             self.events.put({"t": "say", "v": f"⚠️ {path.name} gagal dikirim: {ex or type(ex).__name__}"})
@@ -326,6 +329,7 @@ class Net:
                                 d = msg.data
                                 self.bytes += len(d)
                                 if d[0] == 1:
+                                    self.vbytes += len(d)
                                     self.video.push(d[2:], d[1] == 1)
                                 elif d[0] == 2:
                                     self.audio.push(d[2:])
@@ -464,7 +468,6 @@ class Window:
         self.fps_log = []
         self.luma = None
         self.blind = 0
-        self.badenc_sent = set()
         self.pending_move = None
         self.last_move = 0
         self.got = 0
@@ -690,7 +693,9 @@ class Window:
             text = p.decode("utf-8", "replace") if isinstance(p, bytes) else ""
             text = text.replace("\r\n", "\n")
             if text and text != self.clip:
-                if self.clip is not None:   # isi clipboard sebelum aplikasi dibuka tidak dikirim diam-diam
+                if len(json.dumps(text)) > 1_000_000:   # batas pesan host 1 MB: lebih dari itu sambungan diputus
+                    self.say("⚠️ teks terlalu besar untuk clipboard, kirim sebagai file")
+                elif self.clip is not None:   # isi clipboard sebelum aplikasi dibuka tidak dikirim diam-diam
                     self.net.send(t="clip", v=text)
                 self.clip = text
         if self.clip is None:
@@ -762,6 +767,8 @@ class Window:
         elif t == "hello":
             old, self.hello = self.hello, m
             self.sync_menu()
+            if old.get("gen") != m.get("gen"):
+                self.blind = 0
             if (old.get("w"), old.get("h"), old.get("encoder")) != (m.get("w"), m.get("h"), m.get("encoder")):
                 self.video.reset()
             if m.get("desk", "Default") != "Default" and m.get("desk") != old.get("desk"):
@@ -781,7 +788,8 @@ class Window:
     def tick(self, dt):
         dec, self.video.decoded = self.video.decoded, 0
         got, self.net.bytes = self.net.bytes, 0
-        self.got = got / dt
+        vgot, self.net.vbytes = self.net.vbytes, 0
+        self.got = vgot / dt
         if self.message() != self.shown:
             self.dirty = True
         fps = round(dec / dt)
@@ -790,15 +798,14 @@ class Window:
         self.title(fps, got * 8 / dt / 1e6)
         # data video masuk tapi tidak ada gambar: catat alasannya & minta host ganti encoder
         enc = self.hello.get("encoder", "")
-        self.blind = self.blind + 1 if self.net_up() and got > 20000 and not dec else 0
+        self.blind = self.blind + 1 if self.net_up() and vgot and not dec else 0
         if self.blind == 2 and self.video.kind == "GPU":   # driver GPU bisa diam tanpa error: coba CPU dulu
             self.report("decoder GPU tidak mengeluarkan gambar, pindah ke CPU")
             self.video.hw_failed = True
             self.video.reset()
-        if self.blind == 5 and enc and enc not in self.badenc_sent:
-            self.badenc_sent.add(enc)
+        if self.blind == 5:   # sekali per aliran: hello dengan gen baru mengulang hitungan
             self.report(f"encoder {enc}: data masuk tapi 0 frame tampil")
-            self.net.send(t="badenc", enc=enc)
+            self.net.send(t="badenc", enc=enc, gen=self.hello.get("gen"))
 
     def run(self):
         """Hasil: None = ditutup pengguna, teks = kembali ke login dengan pesan itu."""
