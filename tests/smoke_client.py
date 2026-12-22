@@ -11,7 +11,31 @@ import json
 import sys
 import time
 
-from aiohttp import ClientSession, WSMsgType
+import socket
+
+from aiohttp import ClientSession, TCPConnector, WSMsgType
+from aiohttp.resolver import ThreadedResolver
+
+
+class Resolver(ThreadedResolver):
+    """DNS runner CI kadang tidak mengenali alamat trycloudflare baru: tanya langsung ke DNS Cloudflare (DoH)."""
+    note = None
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        try:
+            return await super().resolve(host, port, family)
+        except OSError as ex:
+            async with ClientSession() as s:
+                async with s.get("https://1.1.1.1/dns-query", params={"name": host, "type": "A"},
+                                 headers={"accept": "application/dns-json"}) as r:
+                    d = await r.json(content_type=None)
+            ips = [a["data"] for a in d.get("Answer", []) if a["type"] == 1]
+            Resolver.note = f"DNS sistem gagal ({ex}); DNS Cloudflare: status={d.get('Status')} {ips}"
+            print(Resolver.note, file=sys.stderr)
+            if not ips:
+                raise
+            return [{"hostname": host, "host": ip, "port": port, "family": socket.AF_INET, "proto": 0,
+                     "flags": socket.AI_NUMERICHOST} for ip in ips]
 
 
 def nal_types(au):
@@ -28,7 +52,7 @@ async def run(url, pw, seconds, need_audio, clip_text, lock_after=0, sas=False):
     rep = {"auth": False, "hello": None, "frames": 0, "keyframes": 0, "first_key_has_sps": None,
            "first_frame_ms": None, "audio_packets": 0, "pong": False, "bytes": 0}
     ws_url = url.replace("http", "ws", 1).rstrip("/") + "/ws"
-    async with ClientSession() as s:
+    async with ClientSession(connector=TCPConnector(resolver=Resolver())) as s:
         async with s.get(url) as r:
             rep["index_status"] = r.status
         async with s.ws_connect(ws_url, max_msg_size=0) as ws:
