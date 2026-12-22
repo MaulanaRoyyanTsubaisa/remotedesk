@@ -142,8 +142,9 @@ jobs:
           $cfg = Get-Content "$env:APPDATA/RemoteDesk/config.json" -Raw | ConvertFrom-Json
           $rc = 1
           if ($st.state -eq "ok") {
-            for ($t = 0; $t -lt 6 -and $rc -ne 0; $t++) {   # DNS trycloudflare baru butuh beberapa detik
+            for ($t = 0; $t -lt 15 -and $rc -ne 0; $t++) {   # DNS trycloudflare baru butuh beberapa detik
               Start-Sleep 5
+              ipconfig /flushdns | Out-Null   # jawaban "belum ada" jangan dipakai lagi dari cache
               python tests/smoke_client.py $st.url "--password=$($cfg.password)" --seconds 6 > tsmoke.json
               $rc = $LASTEXITCODE
             }
@@ -208,8 +209,9 @@ jobs:
           "::notice title=service-info-dump::$(Get-Content sdump.json -Raw)"
           $trc = 1
           if ($st.state -eq "ok") {
-            for ($t = 0; $t -lt 6 -and $trc -ne 0; $t++) {
+            for ($t = 0; $t -lt 15 -and $trc -ne 0; $t++) {
               Start-Sleep 5
+              ipconfig /flushdns | Out-Null   # jawaban "belum ada" jangan dipakai lagi dari cache
               python tests/smoke_client.py $st.url "--password=$($cfg.password)" --seconds 6 > stsmoke.json
               $trc = $LASTEXITCODE
             }
