@@ -159,6 +159,7 @@ class Host:
         self.clients = set()
         self.screen = None
         self.inp = None
+        self.video_gen = 0
         self.video = None
         self.audio = None
         self.preset = cfg["preset"] if cfg["preset"] in PRESETS else "hd"
@@ -218,6 +219,7 @@ class Host:
         th = even(th)
         self.stream_size = (tw, th)
         plat.FORCE_ENCODER = str(self.cfg.get("encoder", "") or "")   # mis. --set encoder=mf
+        self.video_gen += 1
         self.video = self.screen.video(tw, th, p["fps"], p["kbps"],
                                        self._frame_from_thread, self._video_error_from_thread)
         v = self.video
@@ -234,6 +236,7 @@ class Host:
     def _video_ready(self, v):
         if v is not self.video:
             return
+        self.video_gen += 1   # aliran baru (juga saat encoder diganti watchdog): laporan "badenc" lama tidak berlaku
         tw, th = self.stream_size
         p = PRESETS[self.preset]
         log(f"Video mulai: {tw}x{th} @{p['fps']}fps {p['kbps']}kbps encoder={v.kind}")
@@ -362,7 +365,7 @@ class Host:
     def hello(self):
         return json.dumps({"t": "hello", "w": self.stream_size[0], "h": self.stream_size[1],
                            "preset": self.preset, "presets": list(PRESETS),
-                           "encoder": self.video.kind if self.video else "-",
+                           "encoder": self.video.kind if self.video else "-", "gen": self.video_gen,
                            "monitor": self.cur_monitor,
                            "monitors": [{"name": m["name"], "label": m["label"]} for m in list_monitors()],
                            "host": socket.gethostname(), "os": plat.NAME,
@@ -500,7 +503,7 @@ class Host:
         elif t == "badenc":
             # klien menerima video tapi tidak bisa menampilkannya: coret encoder ini, pakai yang lain
             v = self.video
-            if v is not None and hasattr(v, "mark_bad") and str(m.get("enc")) == v.kind:
+            if hasattr(v, "mark_bad") and v.kind != "?" and m.get("gen") == self.video_gen:
                 log(f"Klien {c.ip}: video encoder {v.kind} tidak bisa ditampilkan, ganti encoder")
                 v.mark_bad()
                 self.stop_video()

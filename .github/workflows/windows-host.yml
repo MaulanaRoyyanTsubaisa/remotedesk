@@ -107,9 +107,10 @@ jobs:
           Start-Sleep 9
           bin/ffmpeg.exe -hide_banner -loglevel error -y -f gdigrab -i desktop -frames:v 1 -vf scale=800:-1 -q:v 6 test-results/desktop.jpg
           "PRATINJAU:" + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/test-results/desktop.jpg"))
-          if (-not $a.WaitForExit(60000)) { Stop-Process $a -Force }
+          $late = -not $a.WaitForExit(60000)
+          if ($late) { Stop-Process $a -Force; $a.WaitForExit(5000) | Out-Null; "::error title=aplikasi native::macet 60 detik" }
           "::notice title=aplikasi native (mode biasa)::rc=$($a.ExitCode) $(Get-Content test-results/app-biasa.json -Raw -ErrorAction SilentlyContinue)"
-          if ($rc -eq 0) { $rc = $a.ExitCode }
+          if ($rc -eq 0) { $rc = if ($late) { 1 } else { $a.ExitCode } }
           Start-Sleep 1
           RemoteDesk-Host/RemoteDesk-Host.exe --stop
           Start-Sleep 3
@@ -198,9 +199,10 @@ jobs:
           "::notice title=chrome (mode penuh)::rc=$brc $b"
           if ($rc -eq 0) { $rc = $brc }
           $a = Start-Process dist/RemoteDesk-App.exe -ArgumentList "--url","http://127.0.0.1:8765","--password=$($cfg.password)","--selftest","12","--report","test-results/app-mode-penuh.json","--shot","test-results/app-mode-penuh.bmp" -PassThru
-          if (-not $a.WaitForExit(60000)) { Stop-Process $a -Force }
+          $late = -not $a.WaitForExit(60000)
+          if ($late) { Stop-Process $a -Force; $a.WaitForExit(5000) | Out-Null; "::error title=aplikasi native::macet 60 detik" }
           "::notice title=aplikasi native (mode penuh)::rc=$($a.ExitCode) $(Get-Content test-results/app-mode-penuh.json -Raw -ErrorAction SilentlyContinue)"
-          if ($rc -eq 0) { $rc = $a.ExitCode }
+          if ($rc -eq 0) { $rc = if ($late) { 1 } else { $a.ExitCode } }
           # tunnel dijalankan service (SYSTEM): alamat dari internet harus bisa dipakai
           $st = $null
           for ($i = 0; $i -lt 60; $i++) {

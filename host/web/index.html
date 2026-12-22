@@ -271,7 +271,7 @@ const isTouch = matchMedia("(pointer: coarse)").matches;
 let ws = null, decoder = null, codecStr = null, ts = 0, wantKey = true;
 let audioCtx = null, adec = null, audioNext = 0, audioOn = store.get("audio", "1") !== "0";
 let streamW = 1280, streamH = 720, connected = false, manualClose = false, retry = 0;
-let blindSecs = 0; const badSent = new Set();
+let blindSecs = 0, vbytes = 0, vgen = null;
 let rtt = 0, srvFps = 0, decFps = 0, decCount = 0, kbps = 0, bytes = 0, hwMode = "-", hostName = "", encName = "";
 let localCursor = store.get("cursor", "0") === "1";
 let touchMode = store.get("touch", "direct");
@@ -291,6 +291,7 @@ function connect(pw) {
     if (typeof ev.data === "string") return onText(JSON.parse(ev.data), pw);
     const d = new Uint8Array(ev.data);
     bytes += d.byteLength;
+    if (d[0] === 1) vbytes += d.byteLength;
     if (d[0] === 1) onVideo(d.subarray(2), d[1] === 1);
     else if (d[0] === 2) onAudio(d.subarray(2));
   };
@@ -315,6 +316,7 @@ function onText(m, pw) {
     if (!store.get("seenGear", "")) { toast("Pengaturan ada di tombol ⚙️", 4000); store.set("seenGear", "1"); }
   } else if (m.t === "hello") {
     streamW = m.w; streamH = m.h; hostName = m.host; encName = m.encoder;
+    if (m.gen !== vgen) { vgen = m.gen; blindSecs = 0; }
     if (cv.width !== m.w || cv.height !== m.h) { cv.width = m.w; cv.height = m.h; }
     $("preset").value = m.preset;
     const ms = $("monitor"); ms.innerHTML = "";
@@ -1051,10 +1053,11 @@ setInterval(() => {
   send({ t: "ping", c: performance.now() });
   decFps = decCount; decCount = 0; kbps = Math.round(bytes * 8 / 1000); bytes = 0;
   // data video masuk tapi tidak ada satu frame pun yang tampil: minta host ganti encoder
-  if (connected && kbps > 0 && decFps === 0) {
-    if (++blindSecs === 4 && encName && !badSent.has(encName)) {
-      badSent.add(encName); report(`encoder ${encName}: ${kbps} kbps masuk tapi 0 frame tampil`);
-      send({ t: "badenc", enc: encName });
+  const vkbps = Math.round(vbytes * 8 / 1000); vbytes = 0;
+  if (connected && vkbps > 0 && decFps === 0) {
+    if (++blindSecs === 4) {   // sekali per aliran: vgen baru mengulang hitungan
+      report(`encoder ${encName}: ${vkbps} kbps masuk tapi 0 frame tampil`);
+      send({ t: "badenc", enc: encName, gen: vgen });
     }
   } else blindSecs = 0;
   const dec = hwMode === "prefer-hardware" ? "GPU" : "CPU";
