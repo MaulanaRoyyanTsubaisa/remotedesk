@@ -507,30 +507,112 @@ def _ff_popen(cmd):
                             bufsize=0, creationflags=CREATE_NO_WINDOW)
 
 
-def _ff_probe(cmd, timeout=12):
-    """Jalankan ffmpeg sampai selesai. Kembali (ok, baris_error_terakhir)."""
-    p = _ff_popen(cmd)
-    err = []
+def _flv_frames(f):
+    """Baca FLV dari ffmpeg, hasilkan (frame Annex-B, keyframe?, jenis NAL). Berhenti dengan EOFError di ujung."""
+    sps_pps = b""
 
-    def drain(f, keep):
+    def rd(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = f.read(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf += chunk
+        return buf
+
+    hdr = rd(9)
+    if hdr[:3] != b"FLV":
+        raise EOFError
+    rd(int.from_bytes(hdr[5:9], "big") - 9 + 4)
+    while True:
+        th = rd(11)
+        size = int.from_bytes(th[1:4], "big")
+        data = rd(size)
+        rd(4)
+        if th[0] != 9 or size < 5 or (data[0] & 0x0F) != 7:
+            continue
+        ptype = data[1]
+        body = data[5:]
+        if ptype == 0:  # AVCDecoderConfigurationRecord
+            sps_pps = _avcc_config_to_annexb(body)
+            continue
+        if ptype != 1:
+            continue
+        raw, p = [], 0
+        if body[:4] == b"\x00\x00\x00\x01" or body[:3] == b"\x00\x00\x01":
+            # sebagian encoder (mis. AMF tanpa extradata) membuat FLV berisi Annex-B, bukan AVCC
+            raw = [n.rstrip(b"\x00") for n in re.split(b"\x00\x00\x01", body)]
+        else:
+            while p + 4 <= len(body):
+                n = int.from_bytes(body[p:p + 4], "big")
+                raw.append(body[p + 4:p + 4 + n])
+                p += 4 + n
+        nals = [b"\x00\x00\x00\x01" + n for n in raw if n]
+        types = {n[4] & 0x1F for n in nals}
+        if 7 in types:   # SPS/PPS di dalam aliran: simpan untuk keyframe berikutnya
+            sps_pps = b"".join(n for n in nals if n[4] & 0x1F in (7, 8))
+        key = (data[0] >> 4) == 1 or 5 in types
+        au = b"".join(nals)
+        if key and 7 not in types:
+            au = sps_pps + au
+        if au:
+            yield au, key, types
+
+
+def _has_sps(au):
+    return any(n and n[0] & 0x1F == 7 for n in au.split(b"\x00\x00\x01")[1:])
+
+
+def _decode_check(h264):
+    """Decode balik hasil encoder. Kembali (jumlah frame yang terbaca, titik paling terang 0..255)."""
+    r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
+                        "-fps_mode", "passthrough", "-vf", "scale=32:18", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"],
+                       input=h264, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                       creationflags=CREATE_NO_WINDOW)
+    return len(r.stdout) // (32 * 18), max(r.stdout[-32 * 18:] or b"\0")
+
+
+def _ff_probe(cmd, timeout=12):
+    """Uji encoder dengan jalur yang sama seperti siaran sungguhan (FLV lewat pipe), lalu decode balik hasilnya.
+    Kembali (ok, keterangan, hitam?): ok hanya kalau gambarnya benar-benar bisa dibaca."""
+    p = _ff_popen(cmd)
+    err, aus = [], []
+
+    def read_err():
         try:
-            for ln in f:
-                if keep:
-                    err.append(ln.decode(errors="replace").strip())
+            for ln in p.stderr:
+                err.append(ln.decode(errors="replace").strip())
         except (OSError, ValueError):
             pass
-    ts = [threading.Thread(target=drain, args=(p.stdout, False), daemon=True),
-          threading.Thread(target=drain, args=(p.stderr, True), daemon=True)]
+
+    def read_out():
+        try:
+            for au, _key, _types in _flv_frames(p.stdout):
+                aus.append(au)
+        except (EOFError, OSError, ValueError):
+            pass
+    ts = [threading.Thread(target=read_out, daemon=True), threading.Thread(target=read_err, daemon=True)]
     for t in ts:
         t.start()
     try:
         p.wait(timeout)
     except subprocess.TimeoutExpired:
         p.kill()
-        return False, "timeout"
+        return False, "timeout", False
     for t in ts:
         t.join(2)
-    return p.returncode == 0, ([e for e in err if e][-1:] or [""])[0]
+    why = ([e for e in err if e][-1:] or [""])[0]
+    if p.returncode != 0 or not aus:
+        return False, why or "tidak ada frame yang keluar", False
+    if not _has_sps(aus[0]):
+        return False, "frame pertama tanpa SPS", False
+    try:
+        n, peak = _decode_check(b"".join(aus))
+    except (OSError, subprocess.SubprocessError) as ex:
+        return True, f"tidak bisa dicek: {ex}", False
+    if not n:
+        return False, f"{len(aus)} frame keluar tapi tidak bisa di-decode", False
+    return True, "", peak < 24
 
 
 # =====================================================================
@@ -642,21 +724,27 @@ class FFVideo:
         mon = dict(self.mon, fps=self.fps)
         now = time.monotonic()
         bad = {i for i, t in _chain_bad.get(key, {}).items() if now - t < BAD_TTL}
+        dark = None   # kandidat pertama yang jalan tapi gambarnya hitam semua
         for i, (enc, chain, mode) in enumerate(cands):
             if i in bad:
                 continue
             if self.stopped:
                 raise RuntimeError("dibatalkan")
             cmd = _ff_cmd(mon, chain, mode, _enc_args(enc, self.kbps, self.fps),
-                          ["-frames:v", "3", "-f", "null", "-"])
-            ok, why = _ff_probe(cmd)
-            why = "" if ok else why
-            log(f"Coba {mode}/{enc:6s} {'OK' if ok else 'gagal'}: {chain.split(',', 1)[-1] if ',' in chain else chain}"
+                          ["-frames:v", "5", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"])
+            ok, why, black = _ff_probe(cmd)
+            black = black and _desktop == "Default"   # layar kunci memang bisa hitam
+            log(f"Coba {mode}/{enc:6s} {'HITAM' if black else 'OK' if ok else 'gagal'}: "
+                f"{chain.split(',', 1)[-1] if ',' in chain else chain}"
                 + (f" -> {why}" if why else "") + (f" [desktop {_desktop}]" if SERVICE_MODE else ""))
-            if ok:
+            if ok and black:
+                dark = dark or (i, enc, chain, mode)
+            elif ok:
                 if mode != "gdi":  # GDI bisa "berhasil" saat layar terkunci: jangan dikunci jadi pilihan tetap
                     _chain_cache[key] = i
                 return i, enc, chain, mode
+        if dark:   # semua kandidat hitam: layarnya memang hitam
+            return dark
         raise RuntimeError("Tidak ada encoder H.264 yang jalan (layar terkunci / UAC sedang tampil?)")
 
     def start(self):
@@ -721,68 +809,16 @@ class FFVideo:
             self.err_tail.append(ln.decode(errors="replace").strip())
 
     def _read_flv(self, proc):
-        f = proc.stdout
-        sps_pps = b""
-
-        def rd(n):
-            buf = b""
-            while len(buf) < n:
-                chunk = f.read(n - len(buf))
-                if not chunk:
-                    raise EOFError
-                buf += chunk
-            return buf
-
         try:
-            hdr = rd(9)
-            if hdr[:3] != b"FLV":
-                raise EOFError
-            rd(int.from_bytes(hdr[5:9], "big") - 9 + 4)
-            while True:
-                th = rd(11)
-                size = int.from_bytes(th[1:4], "big")
-                data = rd(size)
-                rd(4)
-                if th[0] != 9 or size < 5 or (data[0] & 0x0F) != 7:
-                    continue
-                ptype = data[1]
-                body = data[5:]
-                if ptype == 0:  # AVCDecoderConfigurationRecord
-                    sps_pps = _avcc_config_to_annexb(body)
-                    continue
-                if ptype != 1:
-                    continue
-                nals, types, p = [], set(), 0
-                if body[:4] == b"\x00\x00\x00\x01" or body[:3] == b"\x00\x00\x01":
-                    # sebagian encoder (mis. AMF tanpa extradata) membuat FLV berisi Annex-B, bukan AVCC
-                    for nal in re.split(b"\x00\x00\x01", body):
-                        nal = nal.rstrip(b"\x00")
-                        if nal:
-                            types.add(nal[0] & 0x1F)
-                            nals.append(b"\x00\x00\x00\x01" + nal)
-                else:
-                    while p + 4 <= len(body):
-                        n = int.from_bytes(body[p:p + 4], "big")
-                        nal = body[p + 4:p + 4 + n]
-                        p += 4 + n
-                        if nal:
-                            types.add(nal[0] & 0x1F)
-                            nals.append(b"\x00\x00\x00\x01" + nal)
-                if 7 in types:   # SPS/PPS di dalam aliran: simpan untuk keyframe berikutnya
-                    sps_pps = b"".join(x for x in nals if x[4] & 0x1F in (7, 8))
-                key = (data[0] >> 4) == 1 or 5 in types
-                au = b"".join(nals)
-                if key and 7 not in types:
-                    au = sps_pps + au
+            for au, key, types in _flv_frames(proc.stdout):
                 if self.proc is not proc:
                     return  # proses lama yang sudah diganti watchdog: framenya dibuang
-                if au:
-                    if self.nframes == 0 or (key and self.nkeys < 2):
-                        log(f"Video {self.kind}: frame {self.nframes} key={key} {len(au)} byte NAL={sorted(types)} "
-                            f"SPS={'ada' if 7 in types or sps_pps else 'TIDAK ADA'}")
-                    self.nkeys += key
-                    self.nframes += 1
-                    self.on_frame(au, key)
+                if self.nframes == 0 or (key and self.nkeys < 2):
+                    log(f"Video {self.kind}: frame {self.nframes} key={key} {len(au)} byte NAL={sorted(types)} "
+                        f"SPS={'ada' if _has_sps(au) else 'TIDAK ADA'}")
+                self.nkeys += key
+                self.nframes += 1
+                self.on_frame(au, key)
         except (EOFError, OSError, ValueError):
             pass
         if self.proc is not proc:

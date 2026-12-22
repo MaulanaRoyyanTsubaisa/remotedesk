@@ -26,6 +26,7 @@ from pathlib import Path
 import aiohttp
 import av
 import sdl2 as S
+from sdl2 import sdlttf as T
 
 APP = "RemoteDesk"
 IS_WIN = sys.platform == "win32"
@@ -239,10 +240,24 @@ class Audio:
 
 
 # ---------------- jaringan ----------------
+def explain(ex):
+    if isinstance(ex, aiohttp.ClientConnectorDNSError):
+        return "Alamatnya tidak ditemukan. Mungkin baru dibuat atau sudah berganti, dicoba lagi otomatis."
+    if isinstance(ex, aiohttp.ClientConnectorCertificateError):
+        return f"Sertifikat keamanan ditolak: {ex}"
+    if isinstance(ex, (aiohttp.ClientConnectorError, asyncio.TimeoutError)):
+        return "PC rumah tidak menjawab. Pastikan PC-nya menyala dan tersambung internet."
+    if isinstance(ex, aiohttp.WSServerHandshakeError):
+        return f"PC rumah menolak sambungan (kode {ex.status})." + (
+            " Tunnel aktif tapi RemoteDesk di PC rumah tidak jalan." if ex.status >= 500 else "")
+    return f"{type(ex).__name__}: {ex}"
+
+
 class Net:
     """WebSocket ke host di thread asyncio sendiri. Kejadian untuk jendela lewat self.events."""
 
-    def __init__(self, url, pw, video, audio):
+    def __init__(self, url, pw, video, audio, resolve=None):
+        self.resolve = resolve   # alamat quick tunnel berganti tiap host restart: cari ulang saat putus
         self.url, self.pw, self.video, self.audio = url, pw, video, audio
         self.events = queue.Queue()
         self.bytes = 0
@@ -324,13 +339,18 @@ class Net:
                                 self.events.put(m)
                     err = "koneksi ditutup"
                 except Exception as ex:
-                    err = f"{type(ex).__name__}: {ex}"
+                    err = explain(ex)
                 self.ws = None
                 if self.closed:
                     return
                 self.events.put({"t": "down", "v": err})
                 await asyncio.sleep(wait)
                 wait = min(wait * 2, 8)
+                if self.resolve:
+                    try:
+                        self.url = await self.loop.run_in_executor(None, self.resolve)
+                    except Exception:
+                        pass
 
 
 # ---------------- keyboard: scancode SDL -> KeyboardEvent.code (yang dipahami host) ----------------
@@ -420,7 +440,8 @@ class MenuBar:
 
 # ---------------- jendela ----------------
 class Window:
-    def __init__(self, url, pw, args):
+    def __init__(self, url, pw, args, resolve=None, on_auth=None):
+        self.on_auth = on_auth
         self.args = args
         self.notes = []
         self.video = VideoDecoder(lambda: self.net.send(t="kf"), self.report, args.cpu)
@@ -435,6 +456,9 @@ class Window:
         self.clip = None
         self.status = "menyambungkan..."
         self.status_until = 0
+        self.stat = self.last_down = ""
+        self.shown = None
+        self.pic_at = 0
         self.tex = None
         self.tex_key = None
         self.fps_log = []
@@ -443,6 +467,7 @@ class Window:
         self.badenc_sent = set()
         self.pending_move = None
         self.last_move = 0
+        self.got = 0
 
         S.SDL_SetHint(S.SDL_HINT_GRAB_KEYBOARD, b"1")
         S.SDL_SetHint(S.SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, b"1")
@@ -468,7 +493,8 @@ class Window:
                 self.menu = MenuBar(self.win)
             except Exception as ex:
                 self.report(f"menu gagal: {ex}")
-        self.net = Net(url, pw, self.video, self.audio)
+        self.font = self.open_font()
+        self.net = Net(url, pw, self.video, self.audio, resolve)
 
     def report(self, v):
         """Catatan masalah: masuk ke host.log di PC rumah supaya gampang ditelusuri."""
@@ -528,7 +554,52 @@ class Window:
         S.SDL_RenderClear(self.ren)
         if self.tex:
             S.SDL_RenderCopy(self.ren, self.tex, None, S.SDL_Rect(*self.rect()))
+        self.shown = self.message()
+        if self.shown:
+            self.draw_text(self.shown)
         S.SDL_RenderPresent(self.ren)
+
+    @staticmethod
+    def open_font():
+        """Huruf bawaan sistem; tanpa huruf, status tetap ada di judul jendela."""
+        win = os.environ.get("WINDIR", r"C:\Windows")
+        if T.TTF_Init() == 0:
+            for f in (win + r"\Fonts\segoeui.ttf", win + r"\Fonts\arial.ttf",
+                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+                if os.path.exists(f):
+                    font = T.TTF_OpenFont(f.encode(), 22)
+                    if font:
+                        return font
+        return None
+
+    def message(self):
+        """Tulisan di tengah layar selama belum ada gambar, supaya layar gelap selalu ada penjelasannya."""
+        if not self.net_up():
+            return "Menyambungkan ke PC rumah..." + (f"\n{self.last_down}" if self.last_down else "")
+        if time.monotonic() - self.pic_at < 3:
+            return None
+        if self.got > 20000:
+            return f"Video masuk ({self.got * 8 / 1e6:.1f} Mb/s) tapi belum bisa ditampilkan.\nMencoba cara lain..."
+        if self.pic_at:
+            return None   # layar diam: gambar terakhir tetap benar
+        return "Tersambung. Menunggu gambar dari PC rumah..."
+
+    def draw_text(self, text):
+        if not self.font:
+            return
+        surf = T.TTF_RenderUTF8_Blended_Wrapped(self.font, text.encode(), S.SDL_Color(235, 235, 235, 255), 900)
+        if not surf:
+            return
+        tex = S.SDL_CreateTextureFromSurface(self.ren, surf)
+        w, h = surf.contents.w, surf.contents.h
+        S.SDL_FreeSurface(surf)
+        ow, oh = ctypes.c_int(), ctypes.c_int()
+        S.SDL_GetRendererOutputSize(self.ren, ow, oh)
+        x, y = (ow.value - w) // 2, (oh.value - h) // 2
+        S.SDL_SetRenderDrawColor(self.ren, 20, 20, 24, 255)
+        S.SDL_RenderFillRect(self.ren, S.SDL_Rect(x - 20, y - 14, w + 40, h + 28))
+        S.SDL_RenderCopy(self.ren, tex, None, S.SDL_Rect(x, y, w, h))
+        S.SDL_DestroyTexture(tex)
 
     def brightness(self):
         """Rata-rata terang gambar yang benar-benar ada di jendela (dibaca balik dari renderer)."""
@@ -674,6 +745,9 @@ class Window:
         t = m.get("t")
         if t == "auth":
             self.status = ""
+            self.dirty = True
+            if self.on_auth:   # alamat & password terbukti benar: simpan sekarang
+                self.on_auth()
             self.video.reset()
             for v in self.notes:
                 self.net.send(t="dbg", v="aplikasi: " + v)
@@ -683,6 +757,7 @@ class Window:
             self.held.clear()
             self.status = "koneksi terputus, menyambung ulang..."
             self.last_down = m["v"]
+            self.dirty = True
             self.title()
         elif t == "hello":
             old, self.hello = self.hello, m
@@ -706,6 +781,9 @@ class Window:
     def tick(self, dt):
         dec, self.video.decoded = self.video.decoded, 0
         got, self.net.bytes = self.net.bytes, 0
+        self.got = got / dt
+        if self.message() != self.shown:
+            self.dirty = True
         fps = round(dec / dt)
         self.fps_log.append(fps)
         self.net.send(t="ping", c=time.monotonic() * 1000)
@@ -727,7 +805,6 @@ class Window:
         ev = S.SDL_Event()
         t0 = last = time.monotonic()
         self.dirty = True
-        self.last_down = ""
         try:
             while True:
                 has = S.SDL_WaitEventTimeout(ev, 2)
@@ -742,6 +819,7 @@ class Window:
                         return err
                 fr = self.video.take()
                 if fr is not None:
+                    self.pic_at = time.monotonic()
                     self.upload(fr)
                 if fr is not None or self.dirty:
                     self.draw()
@@ -770,7 +848,11 @@ class Window:
         self.net.close()
         if self.audio.dev:
             S.SDL_CloseAudioDevice(self.audio.dev)
+        if self.font:
+            T.TTF_CloseFont(self.font)
+        S.SDL_DestroyRenderer(self.ren)
         S.SDL_DestroyWindow(self.win)
+        T.TTF_Quit()
         S.SDL_Quit()
 
 
@@ -818,12 +900,12 @@ def main():
         except ValueError as ex:
             error, ask = str(ex), True
             continue
-        w = Window(url, pw, args)
+        is_topic = addr.startswith("rd-") and "." not in addr
+        w = Window(url, pw, args, (lambda a=addr: resolve_address(a, ntfy)) if is_topic else None,
+                   lambda: save_saved({"addr": addr, "password": pw if remember else "", "remember": remember}))
         error = w.run()
         w.destroy()
         if error is None:
-            if w.hello:   # pernah tersambung: alamat & password benar
-                save_saved({"addr": addr, "password": pw if remember else "", "remember": remember})
             return
         ask = True
 
