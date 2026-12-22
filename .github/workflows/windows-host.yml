@@ -104,6 +104,9 @@ jobs:
           "::notice title=chrome (mode biasa)::rc=$LASTEXITCODE $b"
           if ($rc -eq 0) { $rc = $LASTEXITCODE }
           $a = Start-Process dist/RemoteDesk-App.exe -ArgumentList "--url","http://127.0.0.1:8765","--password=$($cfg.password)","--selftest","12","--report","test-results/app-biasa.json","--shot","test-results/app-biasa.bmp" -PassThru
+          Start-Sleep 9
+          bin/ffmpeg.exe -hide_banner -loglevel error -y -f gdigrab -i desktop -frames:v 1 -vf scale=800:-1 -q:v 6 test-results/desktop.jpg
+          "PRATINJAU:" + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/test-results/desktop.jpg"))
           if (-not $a.WaitForExit(60000)) { Stop-Process $a -Force }
           "::notice title=aplikasi native (mode biasa)::rc=$($a.ExitCode) $(Get-Content test-results/app-biasa.json -Raw -ErrorAction SilentlyContinue)"
           if ($rc -eq 0) { $rc = $a.ExitCode }
@@ -142,6 +145,7 @@ jobs:
           $cfg = Get-Content "$env:APPDATA/RemoteDesk/config.json" -Raw | ConvertFrom-Json
           $rc = 1
           if ($st.state -eq "ok") {
+            tests/wait_dns.ps1 $st.url
             for ($t = 0; $t -lt 15 -and $rc -ne 0; $t++) {   # DNS trycloudflare baru butuh beberapa detik
               Start-Sleep 5
               ipconfig /flushdns | Out-Null   # jawaban "belum ada" jangan dipakai lagi dari cache
@@ -209,6 +213,7 @@ jobs:
           "::notice title=service-info-dump::$(Get-Content sdump.json -Raw)"
           $trc = 1
           if ($st.state -eq "ok") {
+            tests/wait_dns.ps1 $st.url
             for ($t = 0; $t -lt 15 -and $trc -ne 0; $t++) {
               Start-Sleep 5
               ipconfig /flushdns | Out-Null   # jawaban "belum ada" jangan dipakai lagi dari cache
