@@ -236,10 +236,6 @@ jobs:
           name: hasil-tes-windows
           path: test-results/
 
-      - name: Fail if smoke failed
-        if: steps.smoke.outcome != 'success' || steps.tunnel.outcome != 'success' || steps.service.outcome != 'success'
-        run: exit 1
-
       - uses: actions/upload-artifact@v4
         with:
           name: RemoteDesk-Host-windows
@@ -255,6 +251,10 @@ jobs:
         with:
           name: RemoteDesk-App
           path: dist/RemoteDesk-App.exe
+
+      - name: Fail if smoke failed
+        if: steps.smoke.outcome != 'success' || steps.tunnel.outcome != 'success' || steps.service.outcome != 'success'
+        run: exit 1
 
       - name: Attach to release
         if: github.event_name == 'release'
