@@ -5,6 +5,7 @@ on:
     paths:
       - "host/**"
       - "tests/**"
+      - "client-native/**"
       - ".github/workflows/windows-host.yml"
   workflow_dispatch:
   release:
@@ -29,7 +30,7 @@ jobs:
       - name: Dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install aiohttp pyaudiowpatch pyinstaller
+          python -m pip install aiohttp pyaudiowpatch pyinstaller av pysdl2 pysdl2-dll
 
       - name: Playwright (tes di Chrome)
         run: |
@@ -68,6 +69,14 @@ jobs:
           Compress-Archive -Path $out -DestinationPath RemoteDesk-Host-windows.zip -CompressionLevel Optimal
           "::notice title=size::exe $([math]::Round((Get-Item dist/RemoteDesk-Host.exe).Length/1MB,1)) MB, zip $([math]::Round((Get-Item RemoteDesk-Host-windows.zip).Length/1MB,1)) MB"
 
+      - name: Build RemoteDesk-App.exe (klien native)
+        run: |
+          pyinstaller --noconfirm --onefile --noconsole --name RemoteDesk-App `
+            --icon client-windows/src/icon.ico --collect-submodules av --collect-all sdl2dll `
+            --exclude-module numpy --exclude-module PIL `
+            client-native/remotedesk_client.py
+          "::notice title=size app::$([math]::Round((Get-Item dist/RemoteDesk-App.exe).Length/1MB,1)) MB"
+
       - name: Diagnose display
         continue-on-error: true
         run: |
@@ -94,6 +103,10 @@ jobs:
           $b = node tests/browser_check.mjs http://127.0.0.1:8765 $cfg.password test-results/chrome-biasa 15
           "::notice title=chrome (mode biasa)::rc=$LASTEXITCODE $b"
           if ($rc -eq 0) { $rc = $LASTEXITCODE }
+          $a = Start-Process dist/RemoteDesk-App.exe -ArgumentList "--url","http://127.0.0.1:8765","--password=$($cfg.password)","--selftest","12","--report","test-results/app-biasa.json","--shot","test-results/app-biasa.bmp" -PassThru
+          if (-not $a.WaitForExit(60000)) { Stop-Process $a -Force }
+          "::notice title=aplikasi native (mode biasa)::rc=$($a.ExitCode) $(Get-Content test-results/app-biasa.json -Raw -ErrorAction SilentlyContinue)"
+          if ($rc -eq 0) { $rc = $a.ExitCode }
           Start-Sleep 1
           RemoteDesk-Host/RemoteDesk-Host.exe --stop
           Start-Sleep 3
@@ -179,6 +192,10 @@ jobs:
           $brc = $LASTEXITCODE
           "::notice title=chrome (mode penuh)::rc=$brc $b"
           if ($rc -eq 0) { $rc = $brc }
+          $a = Start-Process dist/RemoteDesk-App.exe -ArgumentList "--url","http://127.0.0.1:8765","--password=$($cfg.password)","--selftest","12","--report","test-results/app-mode-penuh.json","--shot","test-results/app-mode-penuh.bmp" -PassThru
+          if (-not $a.WaitForExit(60000)) { Stop-Process $a -Force }
+          "::notice title=aplikasi native (mode penuh)::rc=$($a.ExitCode) $(Get-Content test-results/app-mode-penuh.json -Raw -ErrorAction SilentlyContinue)"
+          if ($rc -eq 0) { $rc = $a.ExitCode }
           # tunnel dijalankan service (SYSTEM): alamat dari internet harus bisa dipakai
           $st = $null
           for ($i = 0; $i -lt 60; $i++) {
@@ -232,9 +249,14 @@ jobs:
           name: RemoteDesk-Host-exe
           path: dist/RemoteDesk-Host.exe
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RemoteDesk-App
+          path: dist/RemoteDesk-App.exe
+
       - name: Attach to release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$env:RELEASE_TAG" RemoteDesk-Host-windows.zip dist/RemoteDesk-Host.exe --clobber
+        run: gh release upload "$env:RELEASE_TAG" RemoteDesk-Host-windows.zip dist/RemoteDesk-Host.exe dist/RemoteDesk-App.exe --clobber

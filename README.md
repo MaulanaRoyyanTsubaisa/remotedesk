@@ -42,8 +42,8 @@
 <td width="50%" valign="top">
 
 ### 🪶 Klien portable
-- `RemoteDesk.exe` **80 KB**: klik dan jalan, **tanpa install, tanpa admin**
-- Memakai Edge/Chrome yang sudah ada di Windows sebagai mesin decode
+- `RemoteDesk-App.exe`: **aplikasi native**, jendela dan decoder video sendiri, **tanpa browser, tanpa install, tanpa admin**
+- `RemoteDesk.exe` **80 KB**: versi mini yang memakai Edge/Chrome bawaan Windows
 - Bisa juga dari **HP** atau browser mana pun yang mendukung WebCodecs
 - Jendela bebas digeser, diubah ukuran, dan di-**split screen**
 
@@ -331,6 +331,8 @@ remotedesk/
 │   └── web/index.html        # klien (decoder, toolbar, pengaturan)
 ├── tests/                    # uji inti (backend palsu) + smoke test host sungguhan
 ├── .github/workflows/        # build & uji host Windows (mode biasa + mode penuh) di runner Windows
+├── client-native/
+│   └── remotedesk_client.py  # aplikasi klien native (SDL2 + ffmpeg), jadi RemoteDesk-App.exe
 ├── client-windows/
 │   ├── src/                  # launcher C + ikon
 │   └── dist/                 # RemoteDesk.ini + cadangan .cmd
