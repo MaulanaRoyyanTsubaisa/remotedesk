@@ -13,6 +13,7 @@ jobs:
         ver: [latest, "2026.6.0", "2025.11.1", "2025.4.0"]
     steps:
       - run: |
+          set +e
           U=https://github.com/cloudflare/cloudflared/releases
           [ "${{ matrix.ver }}" = latest ] && P=latest/download || P=download/${{ matrix.ver }}
           curl -fsSL $U/$P/cloudflared-linux-amd64 -o cf || { echo "::notice title=${{ matrix.ver }}::versi tidak ada"; exit 0; }
@@ -22,7 +23,7 @@ jobs:
           for i in $(seq 60); do grep -q "Registered tunnel" cf.log && break; sleep 1; done
           H=$(grep -o '[a-z0-9-]*\.trycloudflare\.com' cf.log | grep -v '^api' | head -1)
           R=
-          for i in $(seq 30); do R=$(dig +short @kevin.ns.cloudflare.com "$H" A | head -1); [ -n "$R" ] && break; sleep 3; done
+          for i in $(seq 20); do R=$(dig +short @kevin.ns.cloudflare.com "$H" A | head -1); [ -n "$R" ] && break; sleep 3; done
           S=$(dig @kevin.ns.cloudflare.com "$H" A | grep -o 'status: [A-Z]*')
           C=$([ -n "$R" ] && curl -s -o /dev/null -w '%{http_code}' --resolve "$H:443:$R" "https://$H/")
           echo "::notice title=${{ matrix.ver }}::$V | $H | $S | ip=$R | http=$C"

@@ -481,7 +481,13 @@ class Window:
         if S.SDL_Init(S.SDL_INIT_VIDEO) != 0:
             raise RuntimeError("SDL: " + S.SDL_GetError().decode())
         S.SDL_InitSubSystem(S.SDL_INIT_AUDIO)   # tanpa kartu suara: tetap jalan
-        self.win = S.SDL_CreateWindow(APP.encode(), S.SDL_WINDOWPOS_CENTERED, S.SDL_WINDOWPOS_CENTERED, 1280, 720,
+        # muat di layar kecil (mis. laptop 1366x768) termasuk judul jendela, menu, dan taskbar
+        area = S.SDL_Rect()
+        w, h = 1280, 720
+        if S.SDL_GetDisplayUsableBounds(0, area) == 0 and area.w > 0:
+            k = min(1.0, (area.w - 40) / w, (area.h - 90) / h)
+            w, h = int(w * k), int(h * k)
+        self.win = S.SDL_CreateWindow(APP.encode(), S.SDL_WINDOWPOS_CENTERED, S.SDL_WINDOWPOS_CENTERED, w, h,
                                       S.SDL_WINDOW_RESIZABLE | S.SDL_WINDOW_ALLOW_HIGHDPI)
         if not self.win:
             raise RuntimeError("Jendela gagal dibuat: " + S.SDL_GetError().decode())
