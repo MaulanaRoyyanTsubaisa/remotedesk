@@ -179,6 +179,8 @@ journalctl --user -u remotedesk -f                                   # log
 
 > [!TIP]
 > Kalau muncul SmartScreen *"Windows protected your PC"*, klik **More info → Run anyway** (tidak butuh admin).
+>
+> Di PC sendiri, *"Unknown publisher"* di jendela izin admin bisa diganti nama pembuat dengan `Pasang-Penerbit.ps1` (ada di dalam zip): sertifikat dibuat dan dipercaya hanya di PC itu.
 > Kalau exe diblokir kebijakan kantor, pakai `RemoteDesk-cadangan.cmd`: fungsinya sama, hanya tanpa penangkap tombol Windows/Alt+Tab.
 
 ### 3 · HP / tablet

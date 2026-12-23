@@ -245,6 +245,13 @@ def install(user_conf=None, for_user=None, port=8765):
     done = []
     if not is_admin():
         raise PermissionError("butuh hak admin")
+    if getattr(sys, "frozen", False):   # cek dulu, sebelum menyentuh pemasangan yang sekarang jalan
+        here = Path(sys.executable).resolve().parent
+        lost = [n for n in ("ffmpeg.exe", "cloudflared.exe")
+                if not (here / n).is_file() and not (INSTALL_DIR / n).is_file()]
+        if lost:
+            raise RuntimeError(" dan ".join(lost) + " tidak ada. Pakai paket lengkap RemoteDesk-Host-windows.zip, "
+                               "ekstrak semuanya ke satu folder, lalu ulangi.")
     if service_state() is not None:
         _run(["sc.exe", "stop", SERVICE_NAME])
         _wait_state({1, None})
