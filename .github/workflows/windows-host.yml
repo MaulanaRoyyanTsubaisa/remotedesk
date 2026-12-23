@@ -6,6 +6,7 @@ on:
       - "host/**"
       - "tests/**"
       - "client-native/**"
+      - "packaging/**"
       - ".github/workflows/windows-host.yml"
   workflow_dispatch:
   release:
@@ -52,8 +53,11 @@ jobs:
           "::notice title=ffmpeg::$(($f + $e) -join ' || ')"
 
       - name: Build RemoteDesk-Host.exe
+        env:
+          APP_VERSION: ${{ github.event.release.tag_name || '2.1.0' }}
         run: |
-          pyinstaller --noconfirm --onefile --noconsole --name RemoteDesk-Host `
+          python packaging/version_info.py RemoteDesk-Host "RemoteDesk Host" $env:APP_VERSION ver-host.txt
+          pyinstaller --noconfirm --onefile --noconsole --name RemoteDesk-Host --version-file ver-host.txt `
             --icon client-windows/src/icon.ico `
             --paths host --add-data "host/web;web" `
             --hidden-import plat_windows --hidden-import win_service --hidden-import info_window `
@@ -65,13 +69,17 @@ jobs:
           $out = "RemoteDesk-Host"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item dist/RemoteDesk-Host.exe, bin/ffmpeg.exe, bin/cloudflared.exe $out/
-          Copy-Item host/windows/BACA-SAYA.txt $out/
+          Copy-Item host/windows/BACA-SAYA.txt, host/windows/Pasang-Penerbit.ps1 $out/
+          Copy-Item host/windows/Pasang-Penerbit.ps1 dist/
           Compress-Archive -Path $out -DestinationPath RemoteDesk-Host-windows.zip -CompressionLevel Optimal
           "::notice title=size::exe $([math]::Round((Get-Item dist/RemoteDesk-Host.exe).Length/1MB,1)) MB, zip $([math]::Round((Get-Item RemoteDesk-Host-windows.zip).Length/1MB,1)) MB"
 
       - name: Build RemoteDesk-App.exe (klien native)
+        env:
+          APP_VERSION: ${{ github.event.release.tag_name || '2.1.0' }}
         run: |
-          pyinstaller --noconfirm --onefile --noconsole --name RemoteDesk-App `
+          python packaging/version_info.py RemoteDesk-App "RemoteDesk" $env:APP_VERSION ver-app.txt
+          pyinstaller --noconfirm --onefile --noconsole --name RemoteDesk-App --version-file ver-app.txt `
             --icon client-windows/src/icon.ico --collect-submodules av --collect-all sdl2dll `
             --exclude-module numpy --exclude-module PIL `
             client-native/remotedesk_client.py
@@ -236,6 +244,48 @@ jobs:
           if (Get-Service RemoteDeskHost -ErrorAction SilentlyContinue) { "::error title=uninstall::service masih ada"; exit 1 }
           exit 0
 
+      # identitas pembuat di exe, dan skrip penerbit: tanda tangan sah, exe tetap jalan, mode penuh terpasang, bisa dihapus
+      - name: Publisher test
+        id: publisher
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = "Stop"
+          $me = "Maulana Royyan Tsubaisa"
+          foreach ($f in "RemoteDesk-Host", "RemoteDesk-App") {
+            $v = (Get-Item "dist/$f.exe").VersionInfo
+            "::notice title=identitas::$f | $($v.CompanyName) | $($v.FileDescription) | $($v.ProductVersion) | $($v.LegalCopyright)"
+            if ($v.CompanyName -ne $me) { throw "CompanyName salah di $f" }
+          }
+          # exe saja tanpa ffmpeg/cloudflared: harus ditolak dengan pesan jelas, bukan terpasang setengah
+          New-Item -ItemType Directory -Force pubtest, solo | Out-Null
+          Copy-Item dist/RemoteDesk-Host.exe solo/
+          $p = Start-Process solo/RemoteDesk-Host.exe -ArgumentList "--install-service","--quiet" -Wait -PassThru
+          if ($p.ExitCode -eq 0 -or (Get-Service RemoteDeskHost -ErrorAction SilentlyContinue)) { throw "terpasang tanpa ffmpeg" }
+          Copy-Item RemoteDesk-Host/*, dist/RemoteDesk-App.exe pubtest/ -Force
+          powershell -NoProfile -ExecutionPolicy Bypass -File pubtest/Pasang-Penerbit.ps1 -Pasang
+          if ($LASTEXITCODE -ne 0) { throw "Pasang-Penerbit gagal" }
+          foreach ($f in "pubtest/RemoteDesk-App.exe", "$env:ProgramFiles/RemoteDesk/RemoteDesk-Host.exe") {
+            $s = Get-AuthenticodeSignature $f
+            "::notice title=penerbit::$f -> $($s.Status) $($s.SignerCertificate.Subject)"
+            if ($s.Status -ne "Valid" -or $s.SignerCertificate.Subject -notlike "CN=$me*") { throw "tanda tangan $f tidak sah" }
+          }
+          # update dari folder berisi exe saja: ffmpeg & cloudflared yang sudah terpasang harus tetap ada
+          Copy-Item host/windows/Pasang-Penerbit.ps1 solo/
+          powershell -NoProfile -ExecutionPolicy Bypass -File solo/Pasang-Penerbit.ps1 -Pasang
+          if ($LASTEXITCODE -ne 0) { throw "update exe saja gagal" }
+          $cfg = Get-Content "$env:ProgramData/RemoteDesk/config.json" -Raw | ConvertFrom-Json
+          for ($i = 0; $i -lt 40; $i++) {
+            if (Test-NetConnection 127.0.0.1 -Port 8765 -InformationLevel Quiet -WarningAction SilentlyContinue) { break }
+            Start-Sleep 1
+          }
+          $a = Start-Process pubtest/RemoteDesk-App.exe -ArgumentList "--url","http://127.0.0.1:8765","--password=$($cfg.password)","--selftest","8","--report","test-results/app-bertanda.json" -PassThru
+          if (-not $a.WaitForExit(60000)) { Stop-Process $a -Force; throw "aplikasi bertanda tangan macet" }
+          "::notice title=aplikasi native (bertanda tangan)::rc=$($a.ExitCode) $(Get-Content test-results/app-bertanda.json -Raw)"
+          if ($a.ExitCode -ne 0) { throw "aplikasi bertanda tangan gagal" }
+          Start-Process pubtest/RemoteDesk-Host.exe -ArgumentList "--uninstall-service","--quiet" -Wait
+          powershell -NoProfile -ExecutionPolicy Bypass -File pubtest/Pasang-Penerbit.ps1 -Hapus
+          if (Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\My | Where-Object Subject -like "CN=$me*") { throw "sertifikat belum terhapus" }
+
       # screenshot Chrome + log host: bisa dilihat tanpa PC rumah
       - uses: actions/upload-artifact@v4
         if: always()
@@ -252,7 +302,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: RemoteDesk-Host-exe
-          path: dist/RemoteDesk-Host.exe
+          path: |
+            dist/RemoteDesk-Host.exe
+            dist/Pasang-Penerbit.ps1
 
       - uses: actions/upload-artifact@v4
         with:
@@ -260,7 +312,7 @@ jobs:
           path: dist/RemoteDesk-App.exe
 
       - name: Fail if smoke failed
-        if: steps.smoke.outcome != 'success' || steps.tunnel.outcome != 'success' || steps.service.outcome != 'success'
+        if: steps.smoke.outcome != 'success' || steps.tunnel.outcome != 'success' || steps.service.outcome != 'success' || steps.publisher.outcome != 'success'
         run: exit 1
 
       - name: Attach to release
@@ -268,4 +320,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$env:RELEASE_TAG" RemoteDesk-Host-windows.zip dist/RemoteDesk-Host.exe dist/RemoteDesk-App.exe --clobber
+        run: gh release upload "$env:RELEASE_TAG" RemoteDesk-Host-windows.zip dist/RemoteDesk-Host.exe dist/RemoteDesk-App.exe dist/Pasang-Penerbit.ps1 --clobber

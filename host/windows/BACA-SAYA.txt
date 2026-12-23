@@ -10,6 +10,12 @@ Dipasang di PC RUMAH (yang mau di-remote).
      Status tunnel juga tampil di situ (hijau = tersambung). Selesai.
 3. Di PC kantor buka RemoteDesk.exe seperti biasa.
 
+Tulisan "Unknown publisher"
+---------------------------
+Di PC milik sendiri bisa diganti jadi "Maulana Royyan Tsubaisa". Buka PowerShell sebagai Administrator di folder ini:
+  powershell -ExecutionPolicy Bypass -File Pasang-Penerbit.ps1 -Pasang
+Sertifikatnya dibuat di PC itu sendiri dan hanya berlaku di situ. Membatalkan: ganti -Pasang dengan -Hapus.
+
 MODE PENUH (service, seperti RustDesk / Parsec)
 -----------------------------------------------
 - Jalan sejak PC menyala, SEBELUM login. Kalau PC restart, kamu tetap bisa masuk dan

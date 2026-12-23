@@ -29,6 +29,7 @@ import sdl2 as S
 from sdl2 import sdlttf as T
 
 APP = "RemoteDesk"
+AUTHOR = "Maulana Royyan Tsubaisa"
 IS_WIN = sys.platform == "win32"
 HERE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".config") / "RemoteDesk"
@@ -109,6 +110,7 @@ def ask_login(addr, pw, remember, error=""):
         out.append((e_addr.get().strip(), e_pw.get().strip(), keep.get()))
         root.destroy()
     tk.Button(f, text="Sambungkan", command=ok, width=18, default="active").pack()
+    tk.Label(f, text=f"Dibuat oleh {AUTHOR}", fg="#777").pack(pady=(10, 0))
     root.bind("<Return>", ok)
     root.bind("<Escape>", lambda _: root.destroy())
     (e_pw if addr else e_addr).focus_set()
@@ -394,6 +396,7 @@ MENU = [
     ("PC rumah", [("lock", "Kunci layar\tCtrl+Alt+Shift+L"), ("sas", "Kirim Ctrl+Alt+Del\tCtrl+Alt+End"),
                   ("audio", "Suara\tCtrl+Alt+Shift+A"),
                   ("grab", "Tombol Windows && Alt+Tab ke PC rumah\tCtrl+Alt+Shift+K")]),
+    ("Bantuan", [("about", "Tentang RemoteDesk")]),
 ]
 
 
@@ -678,6 +681,11 @@ class Window:
             self.audio.on = not self.audio.on
             self.net.send(t="audio", on=self.audio.on)
             self.say("suara " + ("hidup" if self.audio.on else "mati"))
+        elif a == "about":
+            S.SDL_SetWindowKeyboardGrab(self.win, S.SDL_FALSE)
+            S.SDL_ShowSimpleMessageBox(S.SDL_MESSAGEBOX_INFORMATION, b"Tentang RemoteDesk",
+                                       f"RemoteDesk\nDibuat oleh {AUTHOR}\n\nLisensi MIT".encode(), self.win)
+            self.set_grab()
         elif a == "grab":
             self.grab = not self.grab
             self.set_grab()

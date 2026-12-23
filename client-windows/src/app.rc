@@ -7,7 +7,9 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
+      VALUE "CompanyName", "Maulana Royyan Tsubaisa"
       VALUE "FileDescription", "RemoteDesk portable client"
+      VALUE "LegalCopyright", "Copyright (c) 2026 Maulana Royyan Tsubaisa. MIT License."
       VALUE "ProductName", "RemoteDesk"
       VALUE "FileVersion", "1.0.0"
     END
