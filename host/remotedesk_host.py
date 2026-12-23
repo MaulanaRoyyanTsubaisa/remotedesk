@@ -147,6 +147,7 @@ class Client:
         self.queue = asyncio.Queue()
         self.need_key = True
         self.want_audio = False
+        self.badenc = 0   # berapa kali klien ini minta ganti encoder
         self.gen = 0        # generasi antrean video; paket generasi lama dibuang
         self.vpending = 0   # jumlah frame video yang masih menunggu dikirim
 
@@ -503,7 +504,8 @@ class Host:
         elif t == "badenc":
             # klien menerima video tapi tidak bisa menampilkannya: coret encoder ini, pakai yang lain
             v = self.video
-            if hasattr(v, "mark_bad") and v.kind != "?" and m.get("gen") == self.video_gen:
+            if hasattr(v, "mark_bad") and v.kind != "?" and m.get("gen") == self.video_gen and c.badenc < 5:
+                c.badenc += 1   # dibatasi: klien yang memang tidak bisa decode apa pun jangan mengganggu klien lain
                 log(f"Klien {c.ip}: video encoder {v.kind} tidak bisa ditampilkan, ganti encoder")
                 v.mark_bad()
                 self.stop_video()

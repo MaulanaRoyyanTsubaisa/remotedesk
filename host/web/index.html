@@ -1054,7 +1054,7 @@ setInterval(() => {
   decFps = decCount; decCount = 0; kbps = Math.round(bytes * 8 / 1000); bytes = 0;
   // data video masuk tapi tidak ada satu frame pun yang tampil: minta host ganti encoder
   const vkbps = Math.round(vbytes * 8 / 1000); vbytes = 0;
-  if (connected && vkbps > 0 && decFps === 0) {
+  if (connected && vkbps > 0 && decFps === 0 && typeof VideoDecoder !== "undefined") {
     if (++blindSecs === 4) {   // sekali per aliran: vgen baru mengulang hitungan
       report(`encoder ${encName}: ${vkbps} kbps masuk tapi 0 frame tampil`);
       send({ t: "badenc", enc: encName, gen: vgen });
