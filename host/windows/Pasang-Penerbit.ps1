@@ -43,6 +43,12 @@ $root.Close()
 
 $exes = @(Get-ChildItem $PSScriptRoot -Filter "RemoteDesk*.exe")
 if (-not $exes) { Write-Host "Tidak ada RemoteDesk*.exe di $PSScriptRoot" -ForegroundColor Red; exit 1 }
+# file yang sedang jalan tidak bisa ditandatangani: tutup RemoteDesk yang dibuka dari folder ini saja
+Get-Process RemoteDesk* -ErrorAction SilentlyContinue | Where-Object { $exes.FullName -contains $_.Path } | ForEach-Object {
+  Write-Host "Menutup $($_.Name) yang sedang terbuka..."
+  Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+  Wait-Process -Id $_.Id -Timeout 10 -ErrorAction SilentlyContinue
+}
 foreach ($f in $exes) {
   Unblock-File $f.FullName
   $r = $null

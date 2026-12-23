@@ -262,6 +262,9 @@ jobs:
           $p = Start-Process solo/RemoteDesk-Host.exe -ArgumentList "--install-service","--quiet" -Wait -PassThru
           if ($p.ExitCode -eq 0 -or (Get-Service RemoteDeskHost -ErrorAction SilentlyContinue)) { throw "terpasang tanpa ffmpeg" }
           Copy-Item RemoteDesk-Host/*, dist/RemoteDesk-App.exe pubtest/ -Force
+          Start-Process pubtest/RemoteDesk-App.exe   # jendela login terbuka: skrip harus menutupnya sendiri
+          Start-Sleep 6
+          if (-not (Get-Process RemoteDesk-App -ErrorAction SilentlyContinue)) { throw "jendela login tidak terbuka" }
           powershell -NoProfile -ExecutionPolicy Bypass -File pubtest/Pasang-Penerbit.ps1 -Pasang
           if ($LASTEXITCODE -ne 0) { throw "Pasang-Penerbit gagal" }
           foreach ($f in "pubtest/RemoteDesk-App.exe", "$env:ProgramFiles/RemoteDesk/RemoteDesk-Host.exe") {
