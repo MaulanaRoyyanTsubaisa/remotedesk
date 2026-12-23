@@ -743,6 +743,9 @@ class FFVideo:
                 if mode != "gdi":  # GDI bisa "berhasil" saat layar terkunci: jangan dikunci jadi pilihan tetap
                     _chain_cache[key] = i
                 return i, enc, chain, mode
+        if bad and not dark:   # sisanya gagal: beri kesempatan lagi yang pernah dicoret, daripada tanpa gambar
+            _chain_bad.pop(key, None)
+            return self._pick()
         if dark:   # semua kandidat hitam: layarnya memang hitam
             return dark
         raise RuntimeError("Tidak ada encoder H.264 yang jalan (layar terkunci / UAC sedang tampil?)")
