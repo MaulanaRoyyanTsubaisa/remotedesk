@@ -82,7 +82,7 @@ class VideoPipeline:
         self.fd = os.dup(fd) if src is None else None   # pegang sendiri, portal boleh ditutup duluan
         self.src = src or (f"pipewiresrc name=src fd={self.fd} path={node_id} keepalive-time=250")
         self.pipeline = self.enc = self.sink = None
-        self._stopped = False
+        self._stopped = self._pending = False
         self._players = []
         self._unhook = lambda: None
         self._lock = threading.Lock()
@@ -92,9 +92,11 @@ class VideoPipeline:
     def _apply_rate(self, force=False):
         """Pasang bitrate & buffer ke encoder. Properti yang dipakai di sini semuanya boleh diubah saat PLAYING."""
         # dari asyncio jangan menunggu: kalau pipeline sedang dibuat, nilai terbaru dipasang sendiri sesudahnya
+        self._pending = True
         if not self._lock.acquire(blocking=force):
-            return
+            return   # pemegang kunci akan memasang nilai terbaru setelah selesai
         try:
+            self._pending = False
             enc, kind = self.enc, self.kind
             if enc is None:
                 return
@@ -117,6 +119,8 @@ class VideoPipeline:
                     enc.set_property(k, v)
         finally:
             self._lock.release()
+            if self._pending:
+                self._apply_rate()
 
     def set_bitrate(self, kbps, fps=None):
         """Ubah bitrate & batas fps langsung, tanpa memulai ulang pipeline."""

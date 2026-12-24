@@ -35,9 +35,15 @@ elif [ ${#MISSING[@]} -gt 0 ]; then
   fi
 fi
 
+if [ ! -w /dev/uinput ] && [ ! -f /etc/udev/rules.d/60-remotedesk-uinput.rules ] && ! can_sudo; then
+  echo "Izin mouse & keyboard (/dev/uinput) belum ada, dan tidak ada terminal untuk password sudo."
+  echo "Tidak ada yang diubah. Jalankan skrip ini langsung dari terminal."
+  exit 1
+fi
+
 echo "==> Salin program host ke $DEST"
 if [ -f "$DEST/remotedesk_host.py" ]; then   # versi sebelumnya, untuk kembali kalau yang baru bermasalah
-  rm -rf "$DEST.lama" && cp -r "$DEST" "$DEST.lama"
+  rm -rf "$DEST.lama" && cp -r "$DEST/." "$DEST.lama"
 fi
 mkdir -p "$DEST" "$HOME/.local/bin"
 cp -r "$SRC/." "$DEST/"
@@ -45,7 +51,7 @@ install -m 755 "$SRC/tools/remotedesk-picker" "$HOME/.local/bin/remotedesk-picke
 
 echo "==> Izin /dev/uinput (mouse & keyboard virtual)"
 if [ ! -f /etc/udev/rules.d/60-remotedesk-uinput.rules ] && ! can_sudo; then
-  echo "    DILEWATI, butuh password sudo: mouse & keyboard belum bisa dikendalikan"
+  echo "    sudah ada (tanpa aturan udev, dilewati)"
 elif [ ! -f /etc/udev/rules.d/60-remotedesk-uinput.rules ]; then
   echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' |
     sudo tee /etc/udev/rules.d/60-remotedesk-uinput.rules >/dev/null

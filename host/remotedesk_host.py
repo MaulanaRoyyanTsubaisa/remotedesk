@@ -269,8 +269,8 @@ class Host:
         rates = [c.flow.kbps for c in self.clients if c.flow.active and not c.flow.dead()]
         if not rates:
             # belum ada laporan: mulai sedang. Setelah 3 detik tetap tidak ada = klien lama, pakai laju penuh
-            old = self.clients and all(c.flow.t_first and time.monotonic() - c.flow.t_first > 3 for c in self.clients
-                                       if not c.flow.active) and not any(c.flow.active for c in self.clients)
+            live = [c.flow for c in self.clients if not c.flow.dead()]
+            old = live and all(f.t_first and time.monotonic() - f.t_first > 3 for f in live)
             return p["fps"], p["kbps"] if old else min(p["kbps"], self.kbps or flow.START_KBPS, flow.START_KBPS)
         kbps = int(min(p["kbps"], *rates))
         # fps ikut turun hanya kalau bisa diubah langsung; di Windows ganti fps = menguji semua encoder lagi

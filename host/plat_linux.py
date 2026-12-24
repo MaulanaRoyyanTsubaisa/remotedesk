@@ -47,13 +47,24 @@ def wl_env():
     return env
 
 
+def _answers(path):
+    """Soket itu benar-benar dijaga compositor (bukan sisa sesi lama)."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1)
+            s.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
 def compositor_ready():
     """Compositor sudah jalan DAN lingkungannya sudah sampai ke systemd/D-Bus. Portal yang terlanjur
     dinyalakan (lewat D-Bus) sebelum itu memilih backend yang salah dan perekaman layar gagal terus."""
     rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     disp = os.environ.get("WAYLAND_DISPLAY")
     if disp:
-        return (rt / disp).exists()
+        return _answers(rt / disp)
     try:
         return "WAYLAND_DISPLAY=" in subprocess.run(["systemctl", "--user", "show-environment"],
                                                     capture_output=True, text=True, timeout=3).stdout
@@ -66,14 +77,8 @@ def adopt_compositor():
     supaya portal menemukan backend yang benar. True kalau ada compositor yang benar-benar menjawab."""
     rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     for p in sorted(rt.glob("wayland-*")):
-        if p.name.endswith(".lock"):
+        if p.name.endswith(".lock") or not _answers(p):
             continue
-        try:
-            with socket.socket(socket.AF_UNIX) as s:
-                s.settimeout(1)
-                s.connect(str(p))
-        except OSError:
-            continue   # sisa soket dari sesi lama
         os.environ["WAYLAND_DISPLAY"] = p.name
         names = [f"WAYLAND_DISPLAY={p.name}"]
         if not os.environ.get("XDG_CURRENT_DESKTOP") and (rt / "hypr").is_dir():
@@ -99,6 +104,8 @@ def wait_compositor():
     global _first_open
     if not compositor_ready():
         if not _first_open:
+            if adopt_compositor():   # compositor dimulai ulang dengan soket baru
+                return
             raise RuntimeError("compositor Wayland tidak jalan")
         log("Menunggu Hyprland/compositor Wayland siap...")
         waited = 0
