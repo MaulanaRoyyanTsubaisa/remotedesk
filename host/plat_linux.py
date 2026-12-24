@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -60,6 +61,36 @@ def compositor_ready():
         return True   # tanpa systemd: biar portal yang menentukan
 
 
+def adopt_compositor():
+    """Compositor hidup tapi tidak pernah memberi tahu systemd (mis. HYPRLAND_NO_SD_VARS): kita yang sampaikan,
+    supaya portal menemukan backend yang benar. True kalau ada compositor yang benar-benar menjawab."""
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    for p in sorted(rt.glob("wayland-*")):
+        if p.name.endswith(".lock"):
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(1)
+                s.connect(str(p))
+        except OSError:
+            continue   # sisa soket dari sesi lama
+        os.environ["WAYLAND_DISPLAY"] = p.name
+        names = [f"WAYLAND_DISPLAY={p.name}"]
+        if not os.environ.get("XDG_CURRENT_DESKTOP") and (rt / "hypr").is_dir():
+            os.environ["XDG_CURRENT_DESKTOP"] = "Hyprland"
+        if os.environ.get("XDG_CURRENT_DESKTOP"):
+            names.append("XDG_CURRENT_DESKTOP=" + os.environ["XDG_CURRENT_DESKTOP"])
+        for cmd in (["dbus-update-activation-environment", "--systemd"], ["systemctl", "--user", "set-environment"]):
+            try:
+                if subprocess.run(cmd + names, capture_output=True, timeout=5).returncode == 0:
+                    break
+            except Exception:
+                pass
+        log(f"Compositor {p.name} ditemukan sendiri")
+        return True
+    return False
+
+
 _first_open = True
 
 
@@ -70,8 +101,12 @@ def wait_compositor():
         if not _first_open:
             raise RuntimeError("compositor Wayland tidak jalan")
         log("Menunggu Hyprland/compositor Wayland siap...")
+        waited = 0
         while not compositor_ready():
             time.sleep(1)
+            waited += 1
+            if waited >= 10 and adopt_compositor():
+                break
         time.sleep(1)
     _first_open = False
 

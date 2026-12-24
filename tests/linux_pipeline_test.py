@@ -117,7 +117,7 @@ def fake_va(desc):
 
 
 def test_picture():
-    r = Run(source())
+    r = Run(source(), force="x264")
     assert r.wait(lambda: len(r.frames) >= 60, 5), r.errors
     r.stop()
     assert r.events[0] == ("ready", "x264") and r.events[1] == "frame", r.events[:2]
@@ -126,7 +126,7 @@ def test_picture():
 
 
 def test_live_rate():
-    r = Run(source(pattern="snow"), kbps=8000)
+    r = Run(source(pattern="snow"), kbps=8000, force="x264")
     r.wait(lambda: r.frames, 5)
     time.sleep(1)
     fps1, kb1 = r.rate(2)
@@ -149,7 +149,7 @@ def test_live_rate():
 
 
 def test_fps_cap():
-    r = Run(source(fps=144), fps=60)
+    r = Run(source(fps=144), fps=60, force="x264")
     r.wait(lambda: r.frames, 5)
     fps, _ = r.rate(1.5)
     r.stop()
@@ -332,7 +332,10 @@ if __name__ == "__main__":
         reset()
         t = time.monotonic()
         try:
-            print(f"OK    {name}: {fn()}  [{time.monotonic() - t:.1f} s]", flush=True)
+            res = fn()
+            if "DILEWATI" in res and os.environ.get("CI"):
+                raise RuntimeError(res)   # di CI semua harus benar-benar jalan
+            print(f"OK    {name}: {res}  [{time.monotonic() - t:.1f} s]", flush=True)
         except Exception as ex:
             bad += 1
             print(f"GAGAL {name}: {type(ex).__name__}: {ex}", flush=True)

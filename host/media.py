@@ -91,7 +91,10 @@ class VideoPipeline:
     # ---- laju: fps & bitrate ----
     def _apply_rate(self, force=False):
         """Pasang bitrate & buffer ke encoder. Properti yang dipakai di sini semuanya boleh diubah saat PLAYING."""
-        with self._lock:
+        # dari asyncio jangan menunggu: kalau pipeline sedang dibuat, nilai terbaru dipasang sendiri sesudahnya
+        if not self._lock.acquire(blocking=force):
+            return
+        try:
             enc, kind = self.enc, self.kind
             if enc is None:
                 return
@@ -112,6 +115,8 @@ class VideoPipeline:
             for k, v in props:    # x264enc: vbv-buf-capacity dalam milidetik, ikut bitrate sendiri
                 if enc.find_property(k):
                     enc.set_property(k, v)
+        finally:
+            self._lock.release()
 
     def set_bitrate(self, kbps, fps=None):
         """Ubah bitrate & batas fps langsung, tanpa memulai ulang pipeline."""
