@@ -5,6 +5,9 @@ set -euo pipefail
 SRC="$(cd "$(dirname "$0")" && pwd)/host"
 DEST="$HOME/.local/share/remotedesk"
 
+# Dari jauh (tanpa terminal) tidak ada yang bisa mengetik password sudo: kerjakan yang tidak butuh sudo saja
+can_sudo() { [ -t 0 ] || sudo -n true 2>/dev/null; }
+
 echo "==> Paket yang dibutuhkan"
 # mesa membawa driver VA-API AMD (dulu paket terpisah libva-mesa-driver): tanpa itu encode jatuh ke CPU
 PKGS=(python python-gobject python-aiohttp python-evdev
@@ -16,7 +19,15 @@ if [ "${XDG_CURRENT_DESKTOP:-}" = "Hyprland" ] || command -v hyprctl >/dev/null;
 fi
 # -T: hanya yang belum ada (paket pengganti seperti mesa-git / *-hyprland-git ikut dihitung)
 mapfile -t MISSING < <(pacman -T "${PKGS[@]}" || true)
-if [ ${#MISSING[@]} -gt 0 ]; then
+if [ ${#MISSING[@]} -gt 0 ] && ! can_sudo; then
+  if ! /usr/bin/python3 -c 'import gi, aiohttp, evdev; gi.require_version("Gst", "1.0"); from gi.repository import Gst
+Gst.init(None); assert all(map(Gst.ElementFactory.find, ("pipewiresrc", "h264parse", "x264enc")))' 2>/dev/null; then
+    echo "Paket wajib belum lengkap (${MISSING[*]}) dan tidak ada terminal untuk password sudo."
+    echo "Tidak ada yang diubah. Jalankan skrip ini langsung dari terminal."
+    exit 1
+  fi
+  echo "    DILEWATI, butuh password sudo: ${MISSING[*]}"
+elif [ ${#MISSING[@]} -gt 0 ]; then
   if ! sudo pacman -S --needed --noconfirm "${MISSING[@]}"; then
     echo "Gagal memasang: ${MISSING[*]}"
     echo "Biasanya daftar paket sudah usang. Jalankan 'sudo pacman -Syu', lalu ulangi skrip ini."
@@ -25,12 +36,17 @@ if [ ${#MISSING[@]} -gt 0 ]; then
 fi
 
 echo "==> Salin program host ke $DEST"
+if [ -f "$DEST/remotedesk_host.py" ]; then   # versi sebelumnya, untuk kembali kalau yang baru bermasalah
+  rm -rf "$DEST.lama" && cp -r "$DEST" "$DEST.lama"
+fi
 mkdir -p "$DEST" "$HOME/.local/bin"
 cp -r "$SRC/." "$DEST/"
 install -m 755 "$SRC/tools/remotedesk-picker" "$HOME/.local/bin/remotedesk-picker"
 
 echo "==> Izin /dev/uinput (mouse & keyboard virtual)"
-if [ ! -f /etc/udev/rules.d/60-remotedesk-uinput.rules ]; then
+if [ ! -f /etc/udev/rules.d/60-remotedesk-uinput.rules ] && ! can_sudo; then
+  echo "    DILEWATI, butuh password sudo: mouse & keyboard belum bisa dikendalikan"
+elif [ ! -f /etc/udev/rules.d/60-remotedesk-uinput.rules ]; then
   echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' |
     sudo tee /etc/udev/rules.d/60-remotedesk-uinput.rules >/dev/null
   sudo modprobe uinput || true   # modul belum dimuat = belum ada perangkat yang bisa diberi izin
