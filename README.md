@@ -72,6 +72,7 @@
 <td valign="top">
 
 ### 🌐 Tembus jaringan mana pun
+- **Kualitas mengikuti jaringan**: di hotspot HP yang lambat, bitrate turun sendiri supaya delay tetap kecil
 - **Cloudflare Tunnel** (gratis): tembus CGNAT, tanpa buka port
 - Alamat tetap dengan domain sendiri, atau alamat acak yang dititipkan ke ntfy.sh
 - Lewat **HTTPS** biasa, jadi lolos jaringan kantor yang ketat
@@ -323,6 +324,7 @@ zig cc -target x86_64-windows-gnu -Os -s -municode -Wl,--subsystem,windows \
 remotedesk/
 ├── host/
 │   ├── remotedesk_host.py    # inti (sama untuk semua OS): server, tunnel, clipboard, file
+│   ├── flow.py               # laju video mengikuti jaringan tiap klien (laporan paket yang sampai)
 │   ├── plat_windows.py       # Windows: DXGI/ffmpeg, WASAPI, SendInput, clipboard, desktop aktif
 │   ├── win_service.py        # Windows mode penuh: service SYSTEM, worker per session, installer
 │   ├── info_window.py        # Windows: jendela info (password, alamat, tombol Salin, status tunnel)

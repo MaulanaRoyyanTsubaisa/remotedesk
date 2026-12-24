@@ -286,12 +286,12 @@ function connect(pw) {
   manualClose = false;
   ws = new WebSocket(wsUrl());
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => ws.send(JSON.stringify({ t: "auth", pw, audio: audioOn }));
+  ws.onopen = () => { nVideo = 0; ws.send(JSON.stringify({ t: "auth", pw, audio: audioOn })); };
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") return onText(JSON.parse(ev.data), pw);
     const d = new Uint8Array(ev.data);
     bytes += d.byteLength;
-    if (d[0] === 1) vbytes += d.byteLength;
+    if (d[0] === 1) { vbytes += d.byteLength; nVideo++; ack(); }
     if (d[0] === 1) onVideo(d.subarray(2), d[1] === 1);
     else if (d[0] === 2) onAudio(d.subarray(2));
   };
@@ -302,6 +302,15 @@ function connect(pw) {
     toast("Koneksi terputus, menyambung ulang...", 0);
     setTimeout(() => connect(pw), wait);
   };
+}
+
+// lapor paket video yang sudah sampai: host menyesuaikan bitrate dengan jaringan (host/flow.py)
+let nVideo = 0, ackTimer = 0, tAck = 0;
+function ack() {
+  if (ackTimer) return;
+  const go = () => { ackTimer = 0; tAck = performance.now(); send({ t: "ack", n: nVideo }); };
+  const wait = tAck + 15 - performance.now();
+  if (wait > 0) ackTimer = setTimeout(go, wait); else go();
 }
 
 function onText(m, pw) {

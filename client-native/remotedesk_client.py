@@ -264,6 +264,9 @@ class Net:
         self.events = queue.Queue()
         self.bytes = self.vbytes = 0
         self.ws = self.session = None
+        self.n_video = 0         # paket video yang sudah sampai, dilaporkan ke host (lihat host/flow.py)
+        self.ack_timer = None
+        self.t_ack = 0
         self.tok = ""
         self.closed = False
         self.loop = asyncio.new_event_loop()
@@ -277,6 +280,21 @@ class Net:
         ws = self.ws
         if ws is not None and not ws.closed:
             self.loop.call_soon_threadsafe(self._send, ws, json.dumps(m))
+
+    def _ack(self, ws):
+        """Lapor paling sering tiap 15 ms; yang terakhir selalu ikut terlapor."""
+        if self.ack_timer:
+            return
+        wait = self.t_ack + 0.015 - self.loop.time()
+
+        def go():
+            self.ack_timer, self.t_ack = None, self.loop.time()
+            if not ws.closed:
+                self._send(ws, f'{{"t":"ack","n":{self.n_video}}}')
+        if wait > 0:
+            self.ack_timer = self.loop.call_later(wait, go)
+        else:
+            go()
 
     def _send(self, ws, s):
         t = self.loop.create_task(ws.send_str(s))
@@ -325,6 +343,7 @@ class Net:
                 try:
                     async with s.ws_connect(self.url.replace("http", "ws", 1) + "/ws", max_msg_size=0,
                                             heartbeat=20, timeout=aiohttp.ClientWSTimeout(ws_close=3)) as ws:
+                        self.n_video = 0
                         await ws.send_str(json.dumps({"t": "auth", "pw": self.pw, "audio": self.audio.on}))
                         async for msg in ws:
                             if msg.type == aiohttp.WSMsgType.BINARY:
@@ -332,6 +351,8 @@ class Net:
                                 self.bytes += len(d)
                                 if d[0] == 1:
                                     self.vbytes += len(d)
+                                    self.n_video += 1
+                                    self._ack(ws)
                                     self.video.push(d[2:], d[1] == 1)
                                 elif d[0] == 2:
                                     self.audio.push(d[2:])

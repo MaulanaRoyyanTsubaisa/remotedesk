@@ -47,6 +47,8 @@ PRESETS = {
 
 T_VIDEO, T_AUDIO = 1, 2
 
+import flow  # noqa: E402
+
 
 def home():
     return Path(plat.home_dir()) if hasattr(plat, "home_dir") else Path.home()
@@ -149,6 +151,7 @@ class Client:
         self.want_audio = False
         self.badenc = 0   # berapa kali klien ini minta ganti encoder
         self.gen = 0        # generasi antrean video; paket generasi lama dibuang
+        self.flow = flow.Flow()
         self.vpending = 0   # jumlah frame video yang masih menunggu dikirim
 
 
@@ -161,6 +164,8 @@ class Host:
         self.screen = None
         self.inp = None
         self.video_gen = 0
+        self.kbps = 0         # bitrate encoder sekarang (mengikuti jaringan klien paling lambat)
+        self.t_rate = 0       # kapan video terakhir dimulai ulang untuk ganti bitrate
         self.video = None
         self.audio = None
         self.preset = cfg["preset"] if cfg["preset"] in PRESETS else "hd"
@@ -221,9 +226,15 @@ class Host:
         self.stream_size = (tw, th)
         plat.FORCE_ENCODER = str(self.cfg.get("encoder", "") or "")   # mis. --set encoder=mf
         self.video_gen += 1
-        self.video = self.screen.video(tw, th, p["fps"], p["kbps"],
-                                       self._frame_from_thread, self._video_error_from_thread)
-        v = self.video
+        fps, self.kbps = self.rate_plan()
+        gen = [None]   # frame & error dari video lama yang datang telat diabaikan
+        self.video = self.screen.video(tw, th, fps, self.kbps,
+                                       lambda d, key: self.loop.call_soon_threadsafe(self.on_frame, d, key, gen[0]),
+                                       lambda m: self.loop.call_soon_threadsafe(self.on_video_error, m, gen[0]))
+        v = gen[0] = self.video
+        if hasattr(v, "set_bitrate") and self.kbps > flow.START_KBPS and not any(c.flow.active for c in self.clients):
+            self.kbps = flow.START_KBPS   # belum tahu jaringannya: mulai sedang, naik sendiri dalam beberapa detik
+            v.set_bitrate(self.kbps, fps)
         if hasattr(v, "on_ready"):   # backend yang memilih encoder di thread (Windows)
             v.on_ready = lambda: self.loop.call_soon_threadsafe(self._video_ready, v)
         try:
@@ -239,8 +250,7 @@ class Host:
             return
         self.video_gen += 1   # aliran baru (juga saat encoder diganti watchdog): laporan "badenc" lama tidak berlaku
         tw, th = self.stream_size
-        p = PRESETS[self.preset]
-        log(f"Video mulai: {tw}x{th} @{p['fps']}fps {p['kbps']}kbps encoder={v.kind}")
+        log(f"Video mulai: {tw}x{th} {self.kbps}kbps encoder={v.kind}")
         for c in self.clients:
             c.need_key = True
         if hasattr(v, "on_ready"):
@@ -252,18 +262,47 @@ class Host:
             self.video = None
             log("Video berhenti")
 
+    # ---------- laju mengikuti jaringan ----------
+    def rate_plan(self):
+        """(fps, kbps) untuk klien yang jaringannya paling lambat."""
+        p = PRESETS[self.preset]
+        rates = [c.flow.kbps for c in self.clients if c.flow.active]
+        if not rates:
+            return p["fps"], p["kbps"]
+        kbps = int(min(p["kbps"], *rates))
+        return (min(p["fps"], 30) if kbps < 2500 else p["fps"]), kbps
+
+    async def rate_loop(self):
+        while True:
+            await asyncio.sleep(flow.TICK)
+            limit = PRESETS[self.preset]["kbps"]
+            for c in self.clients:
+                c.flow.tick(limit)
+            v = self.video
+            if not v or not self.clients:
+                continue
+            fps, kbps = self.rate_plan()
+            ratio, now = kbps / max(self.kbps, 1), time.monotonic()
+            if hasattr(v, "set_bitrate"):
+                # tiap perubahan di encoder AMD/Intel = satu keyframe: turun segera, naik paling sering tiap detik
+                if ratio < 0.89 or (ratio > 1.12 and now - self.t_rate > 1) or (ratio > 1 and kbps == limit):
+                    self.kbps, self.t_rate = kbps, now
+                    v.set_bitrate(kbps, fps)
+            elif getattr(v, "kind", "?") != "?" and (
+                    (ratio < 0.75 and now - self.t_rate > 4) or (ratio > 1.35 and now - self.t_rate > 15)):
+                # encoder yang tidak bisa diubah sambil jalan (Windows): mulai ulang, jangan terlalu sering
+                log(f"Bitrate mengikuti jaringan: {self.kbps} -> {kbps} kbps")
+                self.t_rate = now
+                self.restart_video()
+
     def restart_video(self):
         self.stop_video()
         self.start_video()
         self.send_hello_all()
 
-    def _frame_from_thread(self, data, key):
-        self.loop.call_soon_threadsafe(self.on_frame, data, key)
-
-    def _video_error_from_thread(self, msg):
-        self.loop.call_soon_threadsafe(self.on_video_error, msg)
-
-    def on_video_error(self, msg):
+    def on_video_error(self, msg, v=None):
+        if v is not None and v is not self.video:
+            return
         log("Error video:", msg)
         self.stop_video()
         note = json.dumps({"t": "note", "v": "Layar PC rumah gagal direkam: " + str(msg)[:300]})
@@ -301,10 +340,21 @@ class Host:
             self.retry_delay = min(self.retry_delay * 2, 8)
             self.loop.call_later(self.retry_delay, self.retry_video)
 
-    def on_frame(self, data, key):
+    def on_frame(self, data, key, v=None):
+        if v is not None and v is not self.video:
+            return
         self.frames += 1
         pkt = bytes([T_VIDEO, 1 if key else 0]) + data
         for c in self.clients:
+            was = c.flow.paused
+            if c.flow.blocked():
+                if not was:    # buang yang mengantre di sini; yang di jalan dibiarkan habis dulu
+                    c.gen += 1
+                    c.vpending = 0
+                c.need_key = True
+                continue
+            if was:
+                self.request_keyframe()
             if c.vpending > 3:
                 # Koneksi klien tertinggal: buang frame yang mengantre, lanjut dari keyframe berikutnya
                 # (lebih baik loncat daripada menumpuk delay)
@@ -339,7 +389,7 @@ class Host:
     def on_audio(self, data):
         pkt = bytes([T_AUDIO, 0]) + data
         for c in self.clients:
-            if c.want_audio and c.queue.qsize() < 50:
+            if c.want_audio and c.queue.qsize() < 50 and not c.flow.paused:
                 c.queue.put_nowait((T_AUDIO, 0, pkt))
 
     def update_audio(self):
@@ -391,6 +441,7 @@ class Host:
                     if gen != c.gen:
                         continue
                     c.vpending -= 1
+                    c.flow.on_send(len(pkt))
                 await c.ws.send_bytes(pkt)
         except asyncio.CancelledError:
             pass
@@ -501,6 +552,8 @@ class Host:
             if inp:
                 inp.release_all()
             plat.lock_screen()
+        elif t == "ack":
+            c.flow.on_ack(m.get("n", 0))
         elif t == "badenc":
             # klien menerima video tapi tidak bisa menampilkannya: coret encoder ini, pakai yang lain
             v = self.video
@@ -797,7 +850,7 @@ class Host:
         log(f"Topik    : {self.cfg['ntfy_topic']}  (isi di RemoteDesk.cmd di PC kantor)")
         log(f"Config   : {CONF_FILE}")
         log("=" * 60)
-        tasks = [asyncio.ensure_future(self.fps_counter()), asyncio.ensure_future(self.clipboard_watch())]
+        tasks = [asyncio.ensure_future(self.fps_counter()), asyncio.ensure_future(self.rate_loop()), asyncio.ensure_future(self.clipboard_watch())]
         # reload_tunnel() dari jendela info mungkin sudah membuat tunnel saat server masih menyiapkan diri
         if self.tunnel_task is None and self.cfg.get("tunnel") and not self.args.no_tunnel:
             self.tunnel_task = asyncio.ensure_future(self.run_tunnel())
