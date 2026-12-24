@@ -135,8 +135,16 @@ class VideoPipeline:
             if queue.get_property("current-level-buffers"):
                 return Gst.PadProbeReturn.DROP
         now = time.monotonic()
-        buf = info.get_buffer()
-        buf.pts, buf.dts = int(now * 1e9), Gst.CLOCK_TIME_NONE
+        try:
+            if hasattr(info, "writable_object"):    # gst-python baru melarang mengubah buffer yang dipakai bersama
+                with info.writable_object() as buf:
+                    buf.pts, buf.dts = int(now * 1e9), Gst.CLOCK_TIME_NONE
+            else:
+                buf = info.get_buffer()
+                buf.pts, buf.dts = int(now * 1e9), Gst.CLOCK_TIME_NONE
+        except Exception as ex:   # waktu asli dari sumber masih bisa dipakai; jangan sampai framenya hilang
+            if not self._n_in:
+                log("Waktu frame tidak bisa diisi sendiri:", type(ex).__name__, ex)
         self._due = max(self._due, now - gap / 4) + gap
         self._t_in = now
         self._t_in0 = self._t_in0 or now

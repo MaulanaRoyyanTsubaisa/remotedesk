@@ -25,6 +25,8 @@ class Flow:
         self.lat = None           # latensi terkecil di tick ini
         self.bytes = 0            # byte yang sampai di tick ini
         self.t_tick = self.t_cut = now()
+        self.t_first = None      # kapan paket video pertama dikirim
+        self.t_pause = 0.0
         self.paused = False
         self.stalled = False
         self.kbps = START_KBPS
@@ -34,6 +36,7 @@ class Flow:
 
     def on_send(self, size):
         self.n_sent += 1
+        self.t_first = self.t_first or self.now()
         if self.active or self.n_sent < 300:
             self.sent.append((self.now(), size))
         else:
@@ -55,6 +58,10 @@ class Flow:
     def base_latency(self):
         return min((v for _, v in self.base), default=self.lat or 0.1)
 
+    def dead(self):
+        """Tertahan > 2 detik: kemungkinan sambungan lama yang sudah putus, jangan ikut menentukan bitrate."""
+        return self.paused and self.now() - self.t_pause > 2
+
     def blocked(self):
         """True = jangan kirim frame dulu, jalannya masih penuh."""
         if not self.active:
@@ -64,6 +71,7 @@ class Flow:
             self.paused = bool(self.sent)       # tunggu jalan benar-benar kosong
         elif age > self.base_latency() + STALL:
             self.paused = self.stalled = True
+            self.t_pause = self.now()
         return self.paused
 
     def tick(self, limit):
@@ -81,7 +89,8 @@ class Flow:
             self.base.popleft()
         self.queue = max(0.0, lat - self.base_latency()) if lat is not None else self.queue
         if stalled or self.queue > QUEUE_BAD:
-            if now - self.t_cut > 0.6:
+            # layar diam: beberapa paket kecil yang telat (sinyal goyang) bukan tanda bitrate kebesaran
+            if now - self.t_cut > 0.6 and (stalled or got > self.kbps * 0.2):
                 self.t_cut = now
                 self.ceiling = max(min(self.kbps, got), self.kbps * 0.5)
                 self.kbps = min(self.kbps, self.ceiling) * (0.6 if stalled else 0.8)

@@ -165,6 +165,8 @@ class Host:
         self.inp = None
         self.video_gen = 0
         self.kbps = 0         # bitrate encoder sekarang (mengikuti jaringan klien paling lambat)
+        self.live_rate = True
+        self.t_start = self.frames_start = 0
         self.t_rate = 0       # kapan video terakhir dimulai ulang untuk ganti bitrate
         self.video = None
         self.audio = None
@@ -212,8 +214,7 @@ class Host:
             self.open_portal()
         except Exception as ex:
             log("Gagal ganti monitor:", ex)
-        self.start_video()
-        self.send_hello_all()
+        self.try_start()
 
     def start_video(self):
         if self.video:
@@ -232,9 +233,8 @@ class Host:
                                        lambda d, key: self.loop.call_soon_threadsafe(self.on_frame, d, key, gen[0]),
                                        lambda m: self.loop.call_soon_threadsafe(self.on_video_error, m, gen[0]))
         v = gen[0] = self.video
-        if hasattr(v, "set_bitrate") and self.kbps > flow.START_KBPS and not any(c.flow.active for c in self.clients):
-            self.kbps = flow.START_KBPS   # belum tahu jaringannya: mulai sedang, naik sendiri dalam beberapa detik
-            v.set_bitrate(self.kbps, fps)
+        self.live_rate = hasattr(v, "set_bitrate")
+        self.t_start, self.frames_start = time.monotonic(), self.frames
         if hasattr(v, "on_ready"):   # backend yang memilih encoder di thread (Windows)
             v.on_ready = lambda: self.loop.call_soon_threadsafe(self._video_ready, v)
         try:
@@ -266,11 +266,15 @@ class Host:
     def rate_plan(self):
         """(fps, kbps) untuk klien yang jaringannya paling lambat."""
         p = PRESETS[self.preset]
-        rates = [c.flow.kbps for c in self.clients if c.flow.active]
+        rates = [c.flow.kbps for c in self.clients if c.flow.active and not c.flow.dead()]
         if not rates:
-            return p["fps"], p["kbps"]
+            # belum ada laporan: mulai sedang. Setelah 3 detik tetap tidak ada = klien lama, pakai laju penuh
+            old = self.clients and all(c.flow.t_first and time.monotonic() - c.flow.t_first > 3 for c in self.clients
+                                       if not c.flow.active) and not any(c.flow.active for c in self.clients)
+            return p["fps"], p["kbps"] if old else min(p["kbps"], self.kbps or flow.START_KBPS, flow.START_KBPS)
         kbps = int(min(p["kbps"], *rates))
-        return (min(p["fps"], 30) if kbps < 2500 else p["fps"]), kbps
+        # fps ikut turun hanya kalau bisa diubah langsung; di Windows ganti fps = menguji semua encoder lagi
+        return (min(p["fps"], 30) if kbps < 2500 and self.live_rate else p["fps"]), kbps
 
     async def rate_loop(self):
         while True:
@@ -297,8 +301,16 @@ class Host:
 
     def restart_video(self):
         self.stop_video()
-        self.start_video()
-        self.send_hello_all()
+        self.try_start()
+
+    def try_start(self):
+        """Mulai video; kalau gagal, selalu ada percobaan ulang (jangan sampai layar mati sampai klien sambung lagi)."""
+        try:
+            self.start_video()
+            self.send_hello_all()
+        except Exception as ex:
+            log("Gagal memulai video, dicoba lagi:", ex)
+            self.loop.call_later(1, self.retry_video)
 
     def on_video_error(self, msg, v=None):
         if v is not None and v is not self.video:
@@ -308,6 +320,9 @@ class Host:
         note = json.dumps({"t": "note", "v": "Layar PC rumah gagal direkam: " + str(msg)[:300]})
         for c in self.clients:
             asyncio.ensure_future(self._safe_send_str(c, note))
+        # sempat jalan normal = masalah sesaat, coba lagi cepat; gagal terus = makin jarang (maks 8 detik)
+        fine = time.monotonic() - self.t_start > 10 and self.frames - self.frames_start > 20
+        self.retry_delay = 1 if fine else min(self.retry_delay * 2, 8)
         if self.clients:
             # mis. layar terkunci / UAC (Windows) atau portal hilang: coba lagi bertahap
             self.loop.call_later(self.retry_delay, self.retry_video)
@@ -334,7 +349,6 @@ class Host:
             self.open_portal()
             self.start_video()
             self.send_hello_all()
-            self.retry_delay = 1
         except Exception as ex:
             log("Gagal memulai ulang capture:", ex)
             self.retry_delay = min(self.retry_delay * 2, 8)
@@ -501,13 +515,17 @@ class Host:
             except Exception as ex2:
                 log("Masih gagal, dicoba lagi nanti:", ex2)
                 self.loop.call_later(2, self.retry_video)
-        self.set_awake(True)
-        self.update_audio()
-        log(f"Klien terhubung: {ip} (total {len(self.clients)})")
-        await ws.send_str(self.hello())
-        self.request_keyframe()
-        send_task = asyncio.ensure_future(self.sender(c))
+        send_task = None
         try:
+            self.set_awake(True)
+            try:
+                self.update_audio()
+            except Exception as ex:
+                log("Suara gagal dimulai:", ex)
+            log(f"Klien terhubung: {ip} (total {len(self.clients)})")
+            await ws.send_str(self.hello())
+            self.request_keyframe()
+            send_task = asyncio.ensure_future(self.sender(c))
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
                     continue
@@ -516,7 +534,8 @@ class Host:
                 except Exception as ex:
                     log("Pesan klien error:", ex)
         finally:
-            send_task.cancel()
+            if send_task:
+                send_task.cancel()
             self.clients.discard(c)
             if self.inp:
                 self.inp.release_all()
@@ -561,8 +580,7 @@ class Host:
                 c.badenc += 1   # dibatasi: klien yang memang tidak bisa decode apa pun jangan mengganggu klien lain
                 log(f"Klien {c.ip}: video encoder {v.kind} tidak bisa ditampilkan, ganti encoder")
                 v.mark_bad()
-                self.stop_video()
-                self.start_video()
+                self.restart_video()
         elif t == "dbg":
             if m.get("v"):
                 log(f"Klien {c.ip}: {str(m.get('v'))[:300]}")
