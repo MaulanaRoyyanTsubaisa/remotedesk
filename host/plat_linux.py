@@ -9,19 +9,19 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import media
 import portal
 from input_linux import LinuxInput
+from media import log
 
 NAME = "linux"
-
-
-def log(*a):
-    import time
-    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+FORCE_ENCODER = ""   # dari config "encoder" (va/nv/x264); kosong = otomatis
 
 
 def config_dir():
@@ -47,6 +47,77 @@ def wl_env():
     return env
 
 
+def _answers(path):
+    """Soket itu benar-benar dijaga compositor (bukan sisa sesi lama)."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1)
+            s.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
+def compositor_ready():
+    """Compositor sudah jalan DAN lingkungannya sudah sampai ke systemd/D-Bus. Portal yang terlanjur
+    dinyalakan (lewat D-Bus) sebelum itu memilih backend yang salah dan perekaman layar gagal terus."""
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    disp = os.environ.get("WAYLAND_DISPLAY")
+    if disp:
+        return _answers(rt / disp)
+    try:
+        return "WAYLAND_DISPLAY=" in subprocess.run(["systemctl", "--user", "show-environment"],
+                                                    capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return True   # tanpa systemd: biar portal yang menentukan
+
+
+def adopt_compositor():
+    """Compositor hidup tapi tidak pernah memberi tahu systemd (mis. HYPRLAND_NO_SD_VARS): kita yang sampaikan,
+    supaya portal menemukan backend yang benar. True kalau ada compositor yang benar-benar menjawab."""
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    for p in sorted(rt.glob("wayland-*")):
+        if p.name.endswith(".lock") or not _answers(p):
+            continue
+        os.environ["WAYLAND_DISPLAY"] = p.name
+        names = [f"WAYLAND_DISPLAY={p.name}"]
+        if not os.environ.get("XDG_CURRENT_DESKTOP") and (rt / "hypr").is_dir():
+            os.environ["XDG_CURRENT_DESKTOP"] = "Hyprland"
+        if os.environ.get("XDG_CURRENT_DESKTOP"):
+            names.append("XDG_CURRENT_DESKTOP=" + os.environ["XDG_CURRENT_DESKTOP"])
+        for cmd in (["dbus-update-activation-environment", "--systemd"], ["systemctl", "--user", "set-environment"]):
+            try:
+                if subprocess.run(cmd + names, capture_output=True, timeout=5).returncode == 0:
+                    break
+            except Exception:
+                pass
+        log(f"Compositor {p.name} ditemukan sendiri")
+        return True
+    return False
+
+
+_first_open = True
+
+
+def wait_compositor():
+    """Saat host baru dinyalakan (service jalan sejak login) tunggu compositor; sesudah itu jangan menahan host."""
+    global _first_open
+    if not compositor_ready():
+        if not _first_open:
+            if adopt_compositor():   # compositor dimulai ulang dengan soket baru
+                return
+            raise RuntimeError("compositor Wayland tidak jalan")
+        log("Menunggu Hyprland/compositor Wayland siap...")
+        waited = 0
+        while not compositor_ready():
+            time.sleep(1)
+            waited += 1
+            if waited >= 10 and adopt_compositor():
+                break
+        time.sleep(1)
+    _first_open = False
+
+
 def hypr_env():
     """Pastikan hyprctl bisa jalan walau host dijalankan dari systemd."""
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
@@ -61,13 +132,25 @@ def hypr_env():
 def _hypr_monitors():
     if not shutil.which("hyprctl"):
         return None
-    hypr_env()
-    try:
-        return json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
-                                         text=True, timeout=3).stdout)
-    except Exception as ex:
-        log("hyprctl gagal:", ex)
-        return None
+    for last in (False, True):
+        hypr_env()
+        try:
+            return json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
+                                             text=True, timeout=3).stdout)
+        except Exception as ex:
+            if last:
+                log("hyprctl gagal:", ex)
+            # tanda instance basi (Hyprland pernah dimulai ulang): cari yang terbaru lalu coba sekali lagi
+            os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+    return None
+
+
+def monitor_on():
+    """Nyalakan monitor yang dimatikan hypridle (dpms); monitor mati tidak mengirim gambar. Tidak menahan pemanggil."""
+    if shutil.which("hyprctl"):
+        hypr_env()
+        threading.Thread(target=subprocess.run, args=(["hyprctl", "dispatch", "dpms", "on"],),
+                         kwargs={"capture_output": True}, daemon=True).start()
 
 
 def screen_geometry(sess, monitor_name):
@@ -99,6 +182,8 @@ def screen_geometry(sess, monitor_name):
 
 def list_monitors():
     """Daftar monitor: [{name, label, desc, brand, w, h}] (Hyprland). Kosong kalau tidak tersedia."""
+    if _first_open:   # pilihan monitor saat boot baru benar kalau compositor sudah siap
+        compositor_ready() or adopt_compositor()
     mons = _hypr_monitors() or []
     out = []
     for m in mons:
@@ -116,6 +201,7 @@ class Screen:
 
     def __init__(self, name, conf_dir):
         self.name = name
+        wait_compositor()
         # Tanda untuk remotedesk-picker: pilih monitor ini otomatis (tanpa klik), karena
         # host sering dinyalakan ulang saat tidak ada orang di depan PC.
         flag = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "remotedesk-pick"
@@ -123,7 +209,12 @@ class Screen:
         try:
             # token izin disimpan per monitor, supaya token lama tidak "memaksa" monitor yang salah
             token = Path(conf_dir) / f"restore_token-{name or 'default'}"
-            self.sess = portal.ScreenCastSession(str(token)).start()
+            self.sess = portal.ScreenCastSession(str(token))
+            self.sess.start()
+        except Exception:
+            if hasattr(self, "sess"):
+                self.sess.close()
+            raise
         finally:
             flag.unlink(missing_ok=True)
         self.size = tuple(self.sess.size)
@@ -134,7 +225,8 @@ class Screen:
         return LinuxInput(self.layout, self.cap)
 
     def video(self, w, h, fps, kbps, on_frame, on_error):
-        return media.VideoPipeline(self.sess.fd, self.sess.node_id, w, h, fps, kbps, on_frame, on_error)
+        return media.VideoPipeline(self.sess.fd, self.sess.node_id, w, h, fps, kbps, on_frame, on_error,
+                                   force=FORCE_ENCODER, on_quiet=monitor_on)
 
     def close(self):
         self.sess.close()
@@ -154,8 +246,7 @@ class Awake:
             self.proc = subprocess.Popen(
                 ["systemd-inhibit", "--what=idle:sleep", "--who=RemoteDesk",
                  "--why=Sedang di-remote", "sleep", "infinity"])
-            if shutil.which("hyprctl"):
-                subprocess.run(["hyprctl", "dispatch", "dpms", "on"], capture_output=True)
+            monitor_on()
         elif not on and self.proc:
             self.proc.terminate()
             self.proc = None

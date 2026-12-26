@@ -7,6 +7,7 @@ on:
       - "tests/**"
       - "client-native/**"
       - "packaging/**"
+      - "install-host-arch.sh"
       - ".github/workflows/windows-host.yml"
   workflow_dispatch:
   release:
@@ -16,6 +17,24 @@ permissions:
   contents: write
 
 jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq python3-gi python3-aiohttp python3-evdev gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-tools pipewire wireplumber dbus
+      - run: bash -n install-host-arch.sh
+      - run: /usr/bin/python3 tests/flow_test.py
+      - run: /usr/bin/python3 tests/fake_core_test.py
+      - run: /usr/bin/python3 tests/linux_pipeline_test.py
+
   build:
     runs-on: windows-latest
     defaults:

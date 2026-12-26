@@ -55,8 +55,9 @@ class ScreenCastSession:
         try:
             self.conn.call_sync(BUS, PATH, IFACE, method, args_builder(handle_token),
                                 None, Gio.DBusCallFlags.NONE, -1, None)
-            GLib.timeout_add_seconds(timeout_s, lambda: (result.setdefault("code", -1), loop.quit()))
+            timer = GLib.timeout_add_seconds(timeout_s, lambda: (result.setdefault("code", -1), loop.quit(), True)[2])
             loop.run()
+            GLib.source_remove(timer)
         finally:
             self.conn.signal_unsubscribe(sub)
         if result.get("code") != 0:
@@ -127,3 +128,6 @@ class ScreenCastSession:
             except GLib.Error:
                 pass
             self.session_handle = None
+        if self.fd is not None:   # pipeline memegang salinannya sendiri
+            os.close(self.fd)
+            self.fd = None
