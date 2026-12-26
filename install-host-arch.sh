@@ -35,7 +35,7 @@ elif [ ${#MISSING[@]} -gt 0 ]; then
   fi
 fi
 
-if [ ! -w /dev/uinput ] && [ ! -f /etc/udev/rules.d/60-remotedesk-uinput.rules ] && ! can_sudo; then
+if [ ! -w /dev/uinput ] && ! can_sudo; then
   echo "Izin mouse & keyboard (/dev/uinput) belum ada, dan tidak ada terminal untuk password sudo."
   echo "Tidak ada yang diubah. Jalankan skrip ini langsung dari terminal."
   exit 1

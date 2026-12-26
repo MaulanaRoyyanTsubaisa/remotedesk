@@ -183,7 +183,7 @@ def screen_geometry(sess, monitor_name):
 def list_monitors():
     """Daftar monitor: [{name, label, desc, brand, w, h}] (Hyprland). Kosong kalau tidak tersedia."""
     if _first_open:   # pilihan monitor saat boot baru benar kalau compositor sudah siap
-        wait_compositor()
+        compositor_ready() or adopt_compositor()
     mons = _hypr_monitors() or []
     out = []
     for m in mons:

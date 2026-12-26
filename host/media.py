@@ -21,6 +21,7 @@ STALL = 5.0      # detik tanpa frame = pipeline dianggap macet
 QUIET = 12.0     # sumber sudah tersambung tapi belum mengirim gambar (layar diam/mati): ditunggu lebih lama
 BAD_TTL = 600    # detik: setelah itu encoder yang dicoret boleh dicoba lagi
 _bad = {}        # encoder -> waktu dicoret
+_no_caps = {}    # encoder -> kapan terakhir formatnya tidak kunjung disepakati
 
 
 def log(*a):
@@ -237,6 +238,13 @@ class VideoPipeline:
                 self.on_error(f"{kind}: {why}")
             break
 
+    def _no_format(self):
+        """Format tak kunjung disepakati: bisa PipeWire yang sedang lambat, bisa encoder yang tidak cocok.
+        Sekali = coba lagi dengan encoder yang sama; dua kali dalam semenit = salahkan encodernya."""
+        now, last = time.monotonic(), _no_caps.get(self.kind, -1e9)
+        _no_caps[self.kind] = now
+        return now - last < 60
+
     def _watch(self, p):
         """Tunggu sampai ada masalah. Hasil: (alasan, salah encoder?, boleh langsung ganti encoder?)."""
         res, bus, t0, asked = [], p.get_bus(), time.monotonic(), False
@@ -269,7 +277,8 @@ class VideoPipeline:
             if self._n_in:
                 return f"aliran layar berhenti {STALL:g} detik", False, False
             if p.get_by_name("q").get_static_pad("sink").get_current_caps() is None:
-                return f"{STALL:g} detik tanpa frame: format gambar layar belum disepakati", True, False
+                return f"{STALL:g} detik tanpa frame: format gambar layar belum disepakati", \
+                    self._no_format(), False
             if not asked:
                 asked = True
                 log("Sumber layar tersambung tapi belum mengirim gambar (layar diam/mati?)")

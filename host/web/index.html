@@ -631,7 +631,10 @@ function pinchMove() {
   if (!gest.pinch && !gest.scrolling) {
     if (d && Math.abs(d - gest.dist0) > 24) { gest.pinch = true; gest.dist = d; }
     else if (zoom > 1) { if (gest.moved) gest.pinch = true; }
-    else if (Math.hypot(avgX() - gest.cx, avgY() - gest.cy) > MOVE_TOL) gest.scrolling = true;
+    else {   // scroll = dua jari bergerak sejajar; satu jari diam lalu merenggang = awal cubitan, tunggu dulu
+      const mid = Math.hypot(avgX() - gest.cx, avgY() - gest.cy);
+      if (mid > MOVE_TOL && Math.abs(d - gest.dist0) < mid) gest.scrolling = true;
+    }
     if (!gest.pinch && !gest.scrolling) return true;      // belum jelas: tunggu
     if (gest.pinch) { gest.cx = avgX(); gest.cy = avgY(); }
   }

@@ -166,6 +166,7 @@ class Host:
         self.video_gen = 0
         self.kbps = 0         # bitrate encoder sekarang (mengikuti jaringan klien paling lambat)
         self.live_rate = True
+        self.fps_now = 0
         self.t_start = self.frames_start = 0
         self.t_rate = 0       # kapan video terakhir dimulai ulang untuk ganti bitrate
         self.video = None
@@ -193,6 +194,8 @@ class Host:
         if self.screen:
             self.screen.close()
             self.screen = None
+        if hasattr(plat, "wait_compositor"):
+            plat.wait_compositor()   # sebelum memilih monitor: daftar monitor baru ada setelah compositor siap
         name = resolve_monitor(self.cfg.get("monitor"))
         log(f"Membuka layar (monitor {name or '?'})...")
         self.screen = plat.Screen(name, CONF_DIR)
@@ -228,6 +231,7 @@ class Host:
         plat.FORCE_ENCODER = str(self.cfg.get("encoder", "") or "")   # mis. --set encoder=mf
         self.video_gen += 1
         fps, self.kbps = self.rate_plan()
+        self.fps_now = fps
         gen = [None]   # frame & error dari video lama yang datang telat diabaikan
         self.video = self.screen.video(tw, th, fps, self.kbps,
                                        lambda d, key: self.loop.call_soon_threadsafe(self.on_frame, d, key, gen[0]),
@@ -289,8 +293,9 @@ class Host:
             ratio, now = kbps / max(self.kbps, 1), time.monotonic()
             if hasattr(v, "set_bitrate"):
                 # tiap perubahan di encoder AMD/Intel = satu keyframe: turun segera, naik paling sering tiap detik
-                if ratio < 0.89 or (ratio > 1.12 and now - self.t_rate > 1) or (ratio > 1 and kbps == limit):
-                    self.kbps, self.t_rate = kbps, now
+                if ratio < 0.89 or (ratio > 1.12 and now - self.t_rate > 1) or (ratio > 1 and kbps == limit) \
+                        or fps != self.fps_now:
+                    self.kbps, self.t_rate, self.fps_now = kbps, now, fps
                     v.set_bitrate(kbps, fps)
             elif getattr(v, "kind", "?") != "?" and (
                     (ratio < 0.75 and now - self.t_rate > 4) or (ratio > 1.35 and now - self.t_rate > 15)):
