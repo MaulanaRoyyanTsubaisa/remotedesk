@@ -11,7 +11,7 @@
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none;
     font: 14px/1.4 "Segoe UI", system-ui, sans-serif; color: var(--txt); -webkit-tap-highlight-color: transparent; }
   #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
-  canvas { width: 100%; height: 100%; object-fit: contain; outline: none; touch-action: none; }
+  canvas { width: 100%; height: 100%; object-fit: contain; outline: none; touch-action: none; transform-origin: 0 0; }
   canvas.stretch { object-fit: fill; }
   canvas.nocursor { cursor: none; }
   input, select, button { font: inherit; color: inherit; background: #1d1e22; border: 1px solid #34353b;
@@ -71,7 +71,7 @@
   /* toolbar mouse mengambang */
   #tools { position: fixed; z-index: 8; display: none; align-items: center; gap: 4px; padding: 4px;
     background: rgba(20,21,24,.86); border: 1px solid #3a3b42; border-radius: 12px; max-width: calc(100vw - 8px);
-    overflow-x: auto; scrollbar-width: none; touch-action: none; user-select: none; -webkit-user-select: none;
+    overflow-x: auto; scrollbar-width: none; touch-action: pan-x; user-select: none; -webkit-user-select: none;
     box-shadow: 0 4px 16px rgba(0,0,0,.4); }
   #tools::-webkit-scrollbar { display: none; }
   body.live.tb #tools { display: flex; }
@@ -81,7 +81,7 @@
   #tools button.on { background: var(--acc); color: #fff; }
   #tools button.lock { background: #1f8a4c; color: #fff; }
   #tools button.lock::after { content: "🔒"; position: absolute; top: -3px; right: -3px; font-size: 9px; }
-  #tools .grip { min-width: 26px; padding: 0; background: none; color: var(--dim); cursor: grab; font-size: 16px; }
+  #tools .grip { touch-action: none; min-width: 26px; padding: 0; background: none; color: var(--dim); cursor: grab; font-size: 16px; }
   #tools .sep { width: 1px; height: 24px; background: #3a3b42; flex: none; }
   #tools.min > :not(.grip):not(.keep) { display: none !important; }
   body.touch #tools .d, body:not(.touch) #tools .m { display: none; }
@@ -131,6 +131,7 @@
 <div id="tools">
   <button class="grip" id="tGrip" data-tip="Geser untuk memindah toolbar|klik untuk kecilkan · Ctrl+Alt+Shift+B sembunyikan">⠿</button>
   <!-- HP / tablet: mode mouse -->
+  <button class="m" id="tZoom">🔍</button>
   <button class="m" data-mode="left">Kiri</button>
   <button class="m" data-mode="right">Kanan</button>
   <button class="m" data-mode="middle">Tengah</button>
@@ -326,7 +327,7 @@ function onText(m, pw) {
   } else if (m.t === "hello") {
     streamW = m.w; streamH = m.h; hostName = m.host; encName = m.encoder;
     if (m.gen !== vgen) { vgen = m.gen; blindSecs = 0; }
-    if (cv.width !== m.w || cv.height !== m.h) { cv.width = m.w; cv.height = m.h; }
+    if (cv.width !== m.w || cv.height !== m.h) { cv.width = m.w; cv.height = m.h; applyZoom(); }
     $("preset").value = m.preset;
     const ms = $("monitor"); ms.innerHTML = "";
     for (const mon of m.monitors || []) { const o = document.createElement("option");
@@ -482,6 +483,43 @@ function normXY(cx, cy) {
   const r = contentRect();
   return { x: Math.min(1, Math.max(0, (cx - r.left) / r.width)), y: Math.min(1, Math.max(0, (cy - r.top) / r.height)) };
 }
+// ---------------- zoom (HP): kanvas diperbesar dengan CSS, jadi contentRect()/normXY() ikut benar sendiri ----------------
+let zoom = 1, zoomX = 0, zoomY = 0;
+const ZOOM_MAX = 6, ZOOM_TAP = 2.5, ZOOM_SLACK = 56;   // SLACK: ruang di bawah supaya taskbar tidak tertutup toolbar
+function applyZoom() {
+  zoom = Math.min(ZOOM_MAX, Math.max(1, zoom)); if (zoom < 1.02) zoom = 1;
+  if (zoom === 1) { zoomX = zoomY = 0; cv.style.transform = ""; }
+  else {
+    const W = cv.offsetWidth, H = cv.offsetHeight;
+    const s = Math.min(W / cv.width, H / cv.height), full = fitMode === "stretch";
+    const w = full ? W : cv.width * s, h = full ? H : cv.height * s;
+    // gambar lebih kecil dari layar = di tengah; lebih besar = tidak boleh digeser melewati tepinya
+    const lim = (v, view, size, slack) => { const off = (view - size) / 2 * zoom, big = size * zoom;
+      return big <= view ? (view - big) / 2 - off : Math.min(-off, Math.max(view - big - slack - off, v)); };
+    zoomX = lim(zoomX, W, w, 0); zoomY = lim(zoomY, H, h, ZOOM_SLACK);
+    cv.style.transform = `translate(${zoomX}px, ${zoomY}px) scale(${zoom})`;
+  }
+  $("tZoom").textContent = zoom === 1 ? "🔍" : zoom.toFixed(1) + "×"; $("tZoom").classList.toggle("on", zoom > 1);
+}
+function zoomAt(z, cx, cy) {   // titik di bawah (cx, cy) tetap di tempatnya
+  z = Math.min(ZOOM_MAX, Math.max(1, z));
+  const k = z / zoom; zoomX = cx - (cx - zoomX) * k; zoomY = cy - (cy - zoomY) * k; zoom = z; applyZoom();
+}
+function toggleZoom() {
+  if (zoom > 1) { zoom = 1; applyZoom(); return; }
+  const r = contentRect(), pad = touchMode === "pad";
+  zoomAt(ZOOM_TAP, pad ? r.left + padPos.x * r.width : innerWidth / 2, pad ? r.top + padPos.y * r.height : innerHeight / 2);
+  toast("Cubit 2 jari = atur zoom · geser 2 jari = pindah · ketuk 🔍 lagi = normal", 3500);
+}
+function followPad() {   // mode touchpad: gambar ikut bergeser supaya kursor selalu kelihatan
+  if (zoom === 1) return;
+  const r = contentRect(), x = r.left + padPos.x * r.width, y = r.top + padPos.y * r.height;
+  const mx = innerWidth * 0.2, my = innerHeight * 0.2;
+  const dx = x < mx ? mx - x : x > innerWidth - mx ? innerWidth - mx - x : 0;
+  const dy = y < my ? my - y : y > innerHeight - my ? innerHeight - my - y : 0;
+  if (dx || dy) { zoomX += dx; zoomY += dy; applyZoom(); }
+}
+addEventListener("resize", () => applyZoom());
 let lastMove = 0, pendingMove = null, moveTimer = 0;
 function flushMove() { moveTimer = 0; if (pendingMove) { send(pendingMove); pendingMove = null; lastMove = performance.now(); } }
 function moveTo(x, y) {
@@ -556,7 +594,7 @@ const MOVE_TOL = 10, HOLD_MS = 500;
 cv.addEventListener("pointermove", (e) => { if (connected && e.pointerType === "touch") touchMove(e); });
 
 function touchDown(e) {
-  e.preventDefault();
+  e.preventDefault(); dropKbd();
   cv.setPointerCapture(e.pointerId);
   touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
   if (touches.size === 1) {
@@ -582,8 +620,37 @@ function touchDown(e) {
     gest.maxTouches = Math.max(gest.maxTouches, touches.size);
     clearTimeout(gest.timer);
     if (gest.dragging) { btn(0, 0); gest.dragging = false; if (gest.modeDrag) modsUp(); gest.modeDrag = false; }
-    gest.kind = "multi"; gest.cx = avgX(); gest.cy = avgY();
+    gest.kind = "multi"; startMulti();
   }
+}
+function fingerDist() { const [a, b] = [...touches.values()]; return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0; }
+function startMulti() { gest.cx = avgX(); gest.cy = avgY(); gest.dist = gest.dist0 = fingerDist(); }
+// true = gerakan 2 jari dipakai untuk zoom / geser gambar, bukan scroll di PC rumah
+function pinchMove() {
+  const d = fingerDist();
+  if (!gest.pinch && !gest.scrolling) {
+    if (d && Math.abs(d - gest.dist0) > 24) { gest.pinch = true; gest.dist = d; }
+    else if (zoom > 1) { if (gest.moved) gest.pinch = true; }
+    else if (Math.hypot(avgX() - gest.cx, avgY() - gest.cy) > MOVE_TOL) gest.scrolling = true;
+    if (!gest.pinch && !gest.scrolling) return true;      // belum jelas: tunggu
+    if (gest.pinch) { gest.cx = avgX(); gest.cy = avgY(); }
+  }
+  if (!gest.pinch) return false;
+  const cx = avgX(), cy = avgY();
+  zoomX += cx - gest.cx; zoomY += cy - gest.cy; gest.cx = cx; gest.cy = cy;
+  zoomAt(d && gest.dist ? zoom * d / gest.dist : zoom, cx, cy); gest.dist = d;
+  return true;
+}
+// kedua jari datang sebagai event terpisah: hitung sekali per frame, setelah dua-duanya bergerak
+let multiRaf = 0;
+function multiFrame() {
+  cancelAnimationFrame(multiRaf); multiRaf = 0;
+  if (gest && gest.kind === "multi" && !pinchMove()) scrollMove();
+}
+function scrollMove() {
+  const cy = avgY(), cx = avgX(), dy = gest.cy - cy, dx = gest.cx - cx;
+  gest.cy = cy; gest.cx = cx;
+  if (dx || dy) wheel(dx * 3, dy * 3);
 }
 function avgY() { let s = 0; for (const t of touches.values()) s += t.y; return s / touches.size; }
 function avgX() { let s = 0; for (const t of touches.values()) s += t.x; return s / touches.size; }
@@ -593,13 +660,8 @@ function touchMove(e) {
   e.preventDefault();
   const px = t.x, py = t.y; t.x = e.clientX; t.y = e.clientY;
   if (Math.hypot(t.x - t.sx, t.y - t.sy) > MOVE_TOL) { if (!gest.moved) clearTimeout(gest.timer); gest.moved = true; }
-  if (gest.kind === "multi" || gest.kind === "scroll1") {
-    const cy = avgY(), cx = avgX();
-    const dy = gest.cy - cy, dx = gest.cx - cx;
-    gest.cy = cy; gest.cx = cx;
-    if (dx || dy) wheel(dx * 3, dy * 3);
-    return;
-  }
+  if (gest.kind === "multi") { if (!multiRaf) multiRaf = requestAnimationFrame(multiFrame); return; }
+  if (gest.kind === "scroll1") { scrollMove(); return; }
   if (touchMode === "direct") {
     if (gest.consumed) return;
     const p = normXY(t.x, t.y);
@@ -609,15 +671,16 @@ function touchMove(e) {
     const r = contentRect();
     padPos.x = Math.min(1, Math.max(0, padPos.x + (t.x - px) / r.width * padSens));
     padPos.y = Math.min(1, Math.max(0, padPos.y + (t.y - py) / r.height * padSens));
-    moveTo(padPos.x, padPos.y);
+    moveTo(padPos.x, padPos.y); followPad();
   }
 }
 
 function touchUp(e, cancel) {
   const t = touches.get(e.pointerId);
+  if (multiRaf) multiFrame();
   touches.delete(e.pointerId);
   if (!gest || !t) return;
-  if (touches.size > 0) return;           // tunggu semua jari diangkat
+  if (touches.size > 0) { if (gest.kind === "multi") startMulti(); return; }   // tunggu semua jari diangkat
   clearTimeout(gest.timer);
   const quick = performance.now() - gest.t0 < 350;
   const tapPos = () => touchMode === "pad" ? padPos : normXY(t.x, t.y);
@@ -843,6 +906,24 @@ function typeText(s) {
   if (skipped) toast(skipped + " karakter tidak didukung dilewati");
 }
 const kbd = $("kbd");
+// Keyboard HP hanya muncul lewat tombol ⌨️. Kolomnya harus dilepas begitu keyboard ditutup:
+// kalau tetap fokus, browser memunculkan keyboard lagi di setiap ketukan.
+const vv = window.visualViewport, vvMax = {};   // tinggi layar tanpa keyboard, per lebar (tegak / mendatar)
+function kbdShown() {
+  if (!vv) return false;
+  const w = Math.round(vv.width); vvMax[w] = Math.max(vvMax[w] || 0, vv.height);
+  return vvMax[w] - vv.height > 120;
+}
+let kbdWas = false;
+kbdShown();
+if (vv) vv.addEventListener("resize", () => { const on = kbdShown(); if (kbdWas && !on) kbd.blur(); kbdWas = on; });
+function dropKbd() { if (document.activeElement === kbd && !kbdShown()) kbd.blur(); }
+function toggleKbd() {
+  if (document.activeElement === kbd && kbdShown()) { kbd.blur(); return; }
+  kbd.blur(); kbd.value = ""; kbd.focus();
+}
+kbd.addEventListener("focus", () => $("tKbd").classList.add("on"));
+kbd.addEventListener("blur", () => $("tKbd").classList.remove("on"));
 kbd.addEventListener("input", (e) => {
   const v = kbd.value;
   withMods(() => {
@@ -898,8 +979,8 @@ $("tAudio").onchange = (e) => setAudio(e.target.checked);
 function applyCursor() { cv.classList.toggle("nocursor", !localCursor); $("tCursor").checked = localCursor; }
 $("tCursor").onchange = (e) => { localCursor = e.target.checked; store.set("cursor", localCursor ? "1" : "0"); applyCursor(); };
 const HINTS = {
-  direct: "Ketuk = klik · tahan = klik kanan · geser 1 jari = drag · geser 2 jari = scroll",
-  pad: "Geser = gerakkan kursor · ketuk = klik · ketuk 2 jari = klik kanan · tahan lalu geser = drag · geser 2 jari = scroll",
+  direct: "Ketuk = klik · tahan = klik kanan · geser 1 jari = drag · geser 2 jari = scroll · cubit 2 jari = zoom (saat zoom, geser 2 jari = pindah gambar)",
+  pad: "Geser = gerakkan kursor · ketuk = klik · ketuk 2 jari = klik kanan · tahan lalu geser = drag · geser 2 jari = scroll · cubit 2 jari = zoom",
 };
 function applyTouch() {
   for (const b of $("touchMode").children) b.classList.toggle("on", b.dataset.v === touchMode);
@@ -962,8 +1043,9 @@ for (const b of document.querySelectorAll("#tools [data-wheel]")) {
     wheel(0, d); stop(); rep = setInterval(() => wheel(0, d), 90); });
   b.addEventListener("pointerup", stop); b.addEventListener("pointerleave", stop); b.addEventListener("pointercancel", stop);
 }
-$("tKbd").onclick = () => { if (isTouch) { kbd.value = ""; kbd.focus(); } else togglePanel(true); };
+$("tKbd").onclick = () => { if (isTouch) toggleKbd(); else togglePanel(true); };
 $("tGear").onclick = () => togglePanel();
+$("tZoom").onclick = toggleZoom;
 document.body.classList.toggle("touch", isTouch);
 let toolsOn = store.get("tools2", "1") === "1";
 function applyTools() { document.body.classList.toggle("tb", toolsOn); $("tTools").checked = toolsOn; placeTools(); }
@@ -1051,7 +1133,7 @@ addEventListener("resize", placeTools);
 function applyFit() { cv.classList.toggle("stretch", fitMode === "stretch");
   for (const b of $("fitMode").children) b.classList.toggle("on", b.dataset.v === fitMode); }
 $("fitMode").onclick = (e) => { const v = e.target.dataset && e.target.dataset.v; if (!v) return;
-  fitMode = v; store.set("fit", v); applyFit(); };
+  fitMode = v; store.set("fit", v); applyFit(); applyZoom(); };
 $("rSens").value = padSens; $("rScroll").value = scrollK;
 $("rSens").oninput = (e) => { padSens = +e.target.value; store.set("sens", padSens); };
 $("rScroll").oninput = (e) => { scrollK = +e.target.value; store.set("scroll", scrollK); };
